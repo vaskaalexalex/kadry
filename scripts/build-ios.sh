@@ -19,7 +19,7 @@ xcrun --sdk iphoneos swiftc -sdk "$sdk" -target arm64-apple-ios17.0 \
   target/aarch64-apple-ios/release/libkadry.a -Xlinker -dead_strip \
   -Xlinker -no_adhoc_codesign -o "$app/Kadry"
 test -x "$app/Kadry"
-xcrun lipo -verify_arch arm64 "$app/Kadry"
+xcrun lipo "$app/Kadry" -verify_arch arm64
 xcrun vtool -show-build "$app/Kadry" | grep -E 'platform +IOS$'
 (cd "$work" && /usr/bin/zip -q -X -r Kadry.ipa Payload)
 mv "$work/Kadry.ipa" build/Kadry.ipa
