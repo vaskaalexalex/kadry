@@ -9,3 +9,6 @@ swiftc -swift-version 5 -parse-as-library -D MOCK_LIBRARY \
   ios/ReviewModel.swift tests/MockLibrary.swift target/release/libkadry.a \
   -o "$work/check"
 (cd "$work" && ./check)
+swiftc -swift-version 5 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
+  ios/PhotoFrame.swift tests/FrameCheck.swift -o "$work/check-frames"
+"$work/check-frames"

@@ -7,6 +7,11 @@ const action = (page, name, scope = 'main') => page.locator(`${scope} [data-acti
 const nav = (page, tab) => action(page, tab, 'nav').click();
 const dialog = (page, name) => action(page, name, 'dialog');
 const current = (page, name) => expect(page.locator('.preview img')).toHaveAttribute('alt', name);
+const photoRatio = (locator) =>
+  locator.evaluate(async (img) => {
+    await img.decode();
+    return img.naturalWidth / img.naturalHeight;
+  });
 const stored = (page) =>
   page.evaluate(() => JSON.parse(localStorage.getItem('kadry.v1:' + new URL('.', location.href).pathname)));
 
@@ -107,6 +112,52 @@ test('default shuffle visits each file once per pass, pauses from either home bu
   await dialog(page, 'finish').click();
   await expect(action(page, 'pick')).toBeVisible();
   expect(await stored(page)).toMatchObject({ deleted: 1, pending: [] });
+});
+
+test('portrait, landscape and square photos fit the frame without sidebars', async ({ page }) => {
+  const files = await page.evaluate(() => {
+    Math.random = () => 0.99;
+    return [
+      [360, 800],
+      [800, 360],
+      [420, 420],
+    ].map(([width, height]) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+      canvas.getContext('2d').fillRect(0, 0, width, height);
+      return { name: width + '.png', base64: canvas.toDataURL().split(',')[1] };
+    });
+  });
+  await page.locator('#files').setInputFiles(
+    files.map(({ name, base64 }) => ({ name, mimeType: 'image/png', buffer: Buffer.from(base64, 'base64') })),
+  );
+  const checkFrame = async () => {
+    const area = await page.locator('.preview').boundingBox();
+    const card = await page.locator('.frame').boundingBox();
+    const image = await page.locator('.preview img').boundingBox();
+    const ratio = await photoRatio(page.locator('.preview img'));
+    expect(card.width).toBeCloseTo(Math.min(area.width, area.height * ratio), 0);
+    expect(card.height).toBeCloseTo(Math.min(area.height, area.width / ratio), 0);
+    expect(image.width).toBeCloseTo(card.width, 0);
+    expect(image.height).toBeCloseTo(card.height, 0);
+  };
+  await current(page, '360.png');
+  await checkFrame();
+  await page.setViewportSize({ width: 375, height: 667 });
+  await checkFrame();
+  await action(page, 'view:0').click();
+  const zoom = await page.locator('dialog .large').boundingBox();
+  expect(zoom.width).toBeCloseTo(zoom.height * (360 / 800), 0);
+  await dialog(page, 'cancel').click();
+  const before = await action(page, 'keep').boundingBox();
+  await swipe(page, 122);
+  await current(page, '800.png');
+  await checkFrame();
+  expect((await action(page, 'keep').boundingBox()).y).toBeCloseTo(before.y, 0);
+  await swipe(page, -122);
+  await current(page, '420.png');
+  await checkFrame();
 });
 
 test('series are optional below the default swipe card', async ({ page }) => {
@@ -215,7 +266,12 @@ test('random-day demo supports both pair choices and undo after automatic day ch
   await expect(header).toBeVisible();
   if ((await header.innerText()).includes('сентября')) await action(page, 'shuffle').click();
   await action(page, 'pair').click();
-  await expect(page.locator('dialog .pair img')).toHaveCount(2);
+  const pair = page.locator('dialog .pair img');
+  await expect(pair).toHaveCount(2);
+  for (const photo of await pair.all()) {
+    const box = await photo.boundingBox();
+    expect(box.height).toBeCloseTo(box.width / (await photoRatio(photo)), 0);
+  }
   await expect(page.locator('dialog .pair [aria-pressed=true] svg')).toHaveCount(1);
   await dialog(page, 'both').click();
   await expect(action(page, 'accept')).toBeVisible();

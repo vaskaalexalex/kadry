@@ -25,6 +25,8 @@ export async function inspect(file, engine, day = 0) {
       }
       media.src = url;
     });
+    // Capture the browser's oriented display dimensions before releasing the decoder.
+    const ratio = video ? media.videoWidth / media.videoHeight : media.naturalWidth / media.naturalHeight;
     let thumb = '';
     if (!video) {
       ctx.fillStyle = '#000';
@@ -39,7 +41,14 @@ export async function inspect(file, engine, day = 0) {
     }
     if (day) engine.kad_add_day(video ? 0 : 1, 0, 0, day);
     else engine.kad_add(video ? 0 : 1, 0, 0);
-    return { name: file.name, size: file.size, url, thumb, video };
+    return {
+      name: file.name,
+      size: file.size,
+      url,
+      thumb,
+      video,
+      ratio: Number.isFinite(ratio) && ratio > 0 ? ratio : 1,
+    };
   } catch {
     URL.revokeObjectURL(url);
     return null;

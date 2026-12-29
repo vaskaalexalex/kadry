@@ -196,11 +196,12 @@ function best(group) {
     group.reduce((a, b) => (engine.kad_score(b) > engine.kad_score(a) ? b : a))
   );
 }
-function media({ video, url, name, thumb }, cls = '') {
+function media({ video, url, name, thumb, ratio }, cls = '') {
   if (!url && !thumb) return icon('play');
-  if (video && url)
-    return `<video class="${cls}" controls playsinline preload="metadata" src="${url}"></video>`;
-  return `<img class="${cls}" draggable="false" alt="${text(name)}" src="${url || thumb}">`;
+  // Saved basket thumbnails are always square.
+  const attrs = cls ? `class="${cls}" style="--ratio:${url ? ratio : 1}"` : '';
+  if (video && url) return `<video ${attrs} controls playsinline preload="metadata" src="${url}"></video>`;
+  return `<img ${attrs} draggable="false" alt="${text(name)}" src="${url || thumb}">`;
 }
 function dayHeader(item, ready) {
   const more = remainingDays().length > 1;
@@ -272,9 +273,12 @@ function review() {
         : `<div class="row"><span class="eyebrow">${deckTitle()} · ${ready + 1} из ${order.length}</span>${btn('exit', 'Завершить', 'link')}</div>
     <progress max="${order.length}" value="${ready}" aria-label="Разобрано"></progress>`
     }
-    <div class="preview">${media(item)}
-      ${group.length > 1 && best(group) === i ? `<span class="badge">${icon('star')}Лучший в серии · ${group.length}</span>` : ''}
-      <button class="expand" data-action="view:${i}" aria-label="Увеличить">${icon('expand')}</button>
+    <div class="preview">
+      <div class="frame" style="--ratio:${item.ratio}">
+        ${media(item)}
+        ${group.length > 1 && best(group) === i ? `<span class="badge">${icon('star')}Лучший в серии · ${group.length}</span>` : ''}
+        <button class="expand" data-action="view:${i}" aria-label="Увеличить">${icon('expand')}</button>
+      </div>
       <div class="sticker discard">${icon('trash')}</div><div class="sticker keep">${icon('check')}</div>
     </div>
     ${
@@ -359,7 +363,8 @@ function compare(selected) {
   selection = selected ?? recommended;
   const options = group
     .map(
-      (i) => `<button aria-pressed="${selection === i}" data-action="select:${i}">
+      (i) => `<button aria-pressed="${selection === i}" data-action="select:${i}"
+      style="--ratio:${items[i].ratio}">
     <img src="${pair ? items[i].url : items[i].thumb}" alt="${text(items[i].name)}">${i === recommended ? icon('star') : ''}</button>`,
     )
     .join('');
@@ -416,7 +421,7 @@ function bindSwipe(el) {
   let drag;
   el.onpointerdown = (e) => {
     if (moving || e.button !== 0 || !e.isPrimary || e.target.closest('button')) return;
-    if (e.target.tagName === 'VIDEO' && e.clientY > el.getBoundingClientRect().bottom - 58) return;
+    if (e.target.tagName === 'VIDEO' && e.clientY > e.target.getBoundingClientRect().bottom - 58) return;
     drag = e.clientX;
     el.setPointerCapture(e.pointerId);
   };

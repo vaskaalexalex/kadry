@@ -14,28 +14,28 @@ private struct AssetView: View {
     @State private var retry = 0
 
     var body: some View {
-        ZStack {
-            Color.black
+        Group {
             if let player {
                 VideoPlayer(player: player)
             } else if let image {
-                Image(uiImage: image).resizable().aspectRatio(contentMode: thumbnail ? .fill : .fit)
-                if asset.mediaType == .video {
-                    Image(systemName: "play.circle.fill").font(thumbnail ? .title3 : .largeTitle)
-                        .foregroundStyle(.white).shadow(radius: 3)
-                }
+                PhotoFrame(image: Image(uiImage: image), thumbnail: thumbnail)
+                    .overlay {
+                        if asset.mediaType == .video {
+                            Image(systemName: "play.circle.fill").font(thumbnail ? .title3 : .largeTitle)
+                                .foregroundStyle(.white).shadow(radius: 3)
+                        }
+                    }
             } else if let failure {
                 if thumbnail {
-                    Image(systemName: "icloud.slash").foregroundStyle(.white)
+                    Color.brand.opacity(0.08).overlay { Image(systemName: "icloud.slash") }
                 } else {
                     VStack(spacing: 16) {
-                        Text(failure).foregroundStyle(.white).multilineTextAlignment(.center)
-                        Button("Повторить") { retry += 1 }.tint(.white).buttonStyle(.bordered)
+                        Text(failure).foregroundStyle(Color.ink).multilineTextAlignment(.center)
+                        Button("Повторить") { retry += 1 }.buttonStyle(.bordered)
                     }.padding()
                 }
-            } else { ProgressView().tint(.white) }
+            } else { ProgressView().tint(.brand) }
         }
-        .clipped()
         .task(id: "\(asset.localIdentifier):\(retry)") {
             failure = nil
             image = nil
@@ -65,8 +65,9 @@ private struct Preview: View {
 
     var body: some View {
         ZStack(alignment: .topTrailing) {
-            Color.black.ignoresSafeArea()
+            Color.paper.ignoresSafeArea()
             AssetView(asset: asset, playable: true)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             Button { dismiss() } label: {
                 Image(systemName: "xmark.circle.fill").font(.title)
                     .foregroundStyle(.white, .black.opacity(0.6)).padding()
@@ -225,32 +226,15 @@ struct ReviewView: View {
             ForEach(previews, id: \.localIdentifier) { preview in
                 let key = preview.localIdentifier
                 AssetView(asset: preview, onReady: { displayed.insert(key) })
+                    .overlay { if key == id { badges(i) } }
+                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                    .shadow(color: .ink.opacity(0.14), radius: 10, y: 5)
                     .opacity(key == id ? 1 : 0)
                     .allowsHitTesting(key == id).accessibilityHidden(key != id)
                     .onDisappear { displayed.remove(key) }
             }
         }
-            .overlay(alignment: .topLeading) {
-                if model.isBest(i) {
-                    Label("Лучший в серии", systemImage: "star.fill").font(.caption.bold())
-                        .foregroundStyle(.white).padding(10).background(.black.opacity(0.6), in: Capsule())
-                        .padding(12)
-                }
-            }
-            .overlay(alignment: .bottom) {
-                if model.isProtected(i) {
-                    Label("Защищён от удаления", systemImage: "lock").font(.footnote)
-                        .padding(10).foregroundStyle(.white).background(.black.opacity(0.6), in: Capsule()).padding()
-                }
-            }
-            .overlay {
-                if abs(offset) > 24 {
-                    Image(systemName: offset > 0 ? "checkmark" : "trash")
-                        .font(.largeTitle.bold()).foregroundStyle(offset > 0 ? Color.mintCheck : Color.red)
-                        .padding(18).background(.white, in: Circle())
-                }
-            }
-            .clipShape(RoundedRectangle(cornerRadius: 25))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
             .onTapGesture { zoomed = true }
             .offset(x: offset)
@@ -266,6 +250,34 @@ struct ReviewView: View {
                 })
             .accessibilityLabel("Открыть кадр")
             .accessibilityAddTraits(.isButton)
+            .layoutPriority(-1)
+    }
+
+    private func badge(_ title: String, _ symbol: String) -> some View {
+        ViewThatFits(in: .horizontal) {
+            Label(title, systemImage: symbol).fixedSize()
+            Image(systemName: symbol).accessibilityLabel(title)
+        }
+        .font(.caption.bold()).foregroundStyle(.white)
+        .padding(9).background(.black.opacity(0.6), in: Capsule())
+    }
+
+    private func badges(_ i: Int) -> some View {
+        ZStack {
+            if model.isBest(i) {
+                badge("Лучший в серии", "star.fill")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+            if model.isProtected(i) {
+                badge("Защищён от удаления", "lock.fill")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            }
+            if abs(offset) > 24 {
+                Image(systemName: offset > 0 ? "checkmark" : "trash")
+                    .font(.largeTitle.bold()).foregroundStyle(offset > 0 ? Color.mintCheck : Color.red)
+                    .padding(18).background(.white, in: Circle())
+            }
+        }.padding(10).allowsHitTesting(false)
     }
 }
 
@@ -289,6 +301,7 @@ private struct PairView: View {
                                 Text("\(n + 1)").font(.headline).foregroundStyle(.white)
                                     .frame(width: 30, height: 30).background(.black.opacity(0.55), in: Circle()).padding(8)
                             }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .contentShape(Rectangle()).onTapGesture { preview = asset }
                             .accessibilityLabel("Увеличить снимок \(n + 1)").accessibilityAddTraits(.isButton)
                             .layoutPriority(-1)
@@ -357,6 +370,7 @@ private struct SeriesView: View {
             }.lineLimit(1).minimumScaleFactor(0.8)
             AssetView(asset: asset, onReady: { ready = i }).id(asset.localIdentifier)
                 .clipShape(RoundedRectangle(cornerRadius: 20))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .contentShape(Rectangle()).onTapGesture { zoomed = true }
                 .accessibilityLabel("Увеличить выбранный кадр").accessibilityAddTraits(.isButton)
                 .layoutPriority(-1)
