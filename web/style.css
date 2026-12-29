@@ -209,6 +209,8 @@ p {
 }
 .privacy {
   display: flex;
+  max-width: 90%;
+  text-align: center;
   gap: 8px;
   color: #75819a;
   align-items: center;
@@ -471,6 +473,7 @@ progress::-webkit-progress-value {
   min-width: 0;
 }
 .details .link {
+  flex-shrink: 0;
   font-size: 14px;
   white-space: nowrap;
   gap: 6px;

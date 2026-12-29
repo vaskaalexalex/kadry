@@ -31,6 +31,16 @@ final class PhotoLibrary {
         return options
     }
 
+    func shuffledPhotos(excluding seen: Set<String>) -> ShuffleDeck {
+        let options = Self.fetchOptions()
+        options.predicate = NSPredicate(format: "mediaType == %d", PHAssetMediaType.image.rawValue)
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let photos = PHAsset.fetchAssets(with: options)
+        return ShuffleDeck(count: photos.count, excluding: seen, assetAt: { photos.object(at: $0) }) { id in
+            let result = PHAsset.fetchAssets(withBurstIdentifier: id, options: options)
+            return (0..<result.count).map { result.object(at: $0) }
+        }
+    }
 
     // Enumerate a single snapshot lazily. Deleting a page must not change
     // which unreviewed item starts the next page.
@@ -86,13 +96,13 @@ final class PhotoLibrary {
         return try DaySelection.page(count: result.count, excluding: seen) { result.object(at: $0) }
     }
 
-    func image(_ asset: PHAsset, maxPixel: Int = 1600) async throws -> UIImage {
+    func image(_ asset: PHAsset, maxPixel: Int = 1600, localOnly: Bool = false) async throws -> UIImage {
         let options = PHImageRequestOptions()
-        options.deliveryMode = .highQualityFormat
-        options.resizeMode = .exact
-        options.isNetworkAccessAllowed = true
+        options.deliveryMode = localOnly ? .fastFormat : .highQualityFormat
+        options.resizeMode = localOnly ? .fast : .exact
+        options.isNetworkAccessAllowed = !localOnly
         let edge = CGFloat(max(1, maxPixel))
-        return try await load { callback in
+        return try await load(acceptPreview: localOnly) { callback in
             manager.requestImage(
                 for: asset, targetSize: CGSize(width: edge, height: edge),
                 contentMode: .aspectFit, options: options, resultHandler: callback
@@ -112,6 +122,7 @@ final class PhotoLibrary {
     // PhotoKit may omit a callback on cancellation or deliver a degraded preview
     // before a final image. The stream serializes completion, timeout and cancel.
     private func load<T>(
+        acceptPreview: Bool = false,
         _ start: (@escaping @Sendable (T?, [AnyHashable: Any]?) -> Void) -> PHImageRequestID
     ) async throws -> T {
         guard hasAccess else { throw LibraryError.access }
@@ -122,7 +133,7 @@ final class PhotoLibrary {
                 continuation.finish(throwing: CancellationError())
             } else if info?[PHImageErrorKey] != nil {
                 continuation.finish(throwing: LibraryError.unavailable)
-            } else if (info?[PHImageResultIsDegradedKey] as? Bool) != true {
+            } else if acceptPreview || (info?[PHImageResultIsDegradedKey] as? Bool) != true {
                 if let value {
                     continuation.yield(value)
                     continuation.finish()
@@ -132,7 +143,7 @@ final class PhotoLibrary {
             }
         }
         let timeout = Task {
-            try await Task.sleep(for: .seconds(45))
+            try await Task.sleep(for: .seconds(acceptPreview ? 2 : 45))
             continuation.finish(throwing: LibraryError.timeout)
         }
         defer { timeout.cancel() }
@@ -150,8 +161,8 @@ final class PhotoLibrary {
 
     // Match the web canvas's 96 × 96 sRGB pixel grid. UIImage.draw applies EXIF
     // orientation and the bitmap context fixes byte order independently of UIKit.
-    func rgba(_ asset: PHAsset) async throws -> [UInt8] {
-        let source = try await image(asset, maxPixel: 192)
+    func rgba(_ asset: PHAsset, localOnly: Bool = false) async throws -> [UInt8] {
+        let source = try await image(asset, maxPixel: 192, localOnly: localOnly)
         let edge = 96
         var pixels = [UInt8](repeating: 0, count: edge * edge * 4)
         try pixels.withUnsafeMutableBytes { raw in

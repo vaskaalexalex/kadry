@@ -9,8 +9,8 @@
   <key>CFBundleIdentifier</key><string>io.github.vaskaalexalex.kadry</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.1.0</string>
-  <key>CFBundleVersion</key><string>2</string>
+  <key>CFBundleShortVersionString</key><string>1.2.0</string>
+  <key>CFBundleVersion</key><string>3</string>
   <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
   <key>CFBundleIcons</key>
   <dict>
@@ -32,7 +32,7 @@
     <key>UISceneConfigurations</key><dict/>
   </dict>
   <key>NSPhotoLibraryUsageDescription</key>
-  <string>«Кадры» сравнивают фото по дням и выбирают лучшие снимки в сериях на iPhone. Разрешите полный доступ для всех дней или выберите отдельные файлы. Удаление только после вашего подтверждения.</string>
+  <string>«Кадры» показывают случайные фотографии из медиатеки и находят серии на iPhone. Разрешите полный доступ для всех фото или выберите отдельные снимки. Удаление только после вашего подтверждения.</string>
   <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key><true/>
   <key>UIUserInterfaceStyle</key><string>Light</string>
 </dict>

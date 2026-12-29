@@ -19,7 +19,9 @@ async function pick(page, ...names) {
   const chooser = page.waitForEvent('filechooser');
   await action(page, 'pick').click();
   await (await chooser).setFiles(names.map(photo));
-  await current(page, names[0] + '.jpg');
+  const first = await page.locator('.preview img').getAttribute('alt');
+  expect(names.map((name) => name + '.jpg')).toContain(first);
+  return first;
 }
 
 // Inject a tiny little-endian APP1 into a public demo image. The time close to
@@ -52,6 +54,76 @@ async function swipe(page, dx) {
 test.beforeEach(async ({ page }) => {
   await page.goto('./');
   await expect(action(page, 'pick')).toBeVisible();
+});
+
+test('default shuffle visits each file once per pass, pauses from either home button and cycles kept photos', async ({
+  page,
+}) => {
+  // A known shuffle allows us to check both order and continuity on resume.
+  await page.evaluate(() => (Math.random = () => 0));
+  await pick(page, 'coast', 'surf', 'alps');
+  await current(page, 'surf.jpg');
+  await action(page, 'trash').click();
+  await current(page, 'alps.jpg');
+  await nav(page, 'home');
+  await expect(page.locator('.start h1')).toBeVisible();
+  await expect(action(page, 'resume')).toHaveText('Продолжить разбор');
+  await expect(action(page, 'bin')).toContainText('1');
+  await action(page, 'resume').click();
+  await current(page, 'alps.jpg');
+  await action(page, 'undo').click();
+  await current(page, 'surf.jpg');
+  await action(page, 'trash').click();
+  await current(page, 'alps.jpg');
+  await action(page, 'keep').click();
+  await current(page, 'coast.jpg');
+  await page.locator('header .brand').click();
+  await expect(page.locator('.start h1')).toBeVisible();
+  await expect(page.locator('.intro')).toContainText('2 из 3');
+  await action(page, 'resume').click();
+  await current(page, 'coast.jpg');
+  // Force the previous frame to the front of the next shuffle. It must move.
+  await page.evaluate(() => (Math.random = () => 0.99));
+  await action(page, 'keep').click();
+  await current(page, 'alps.jpg');
+  await expect(page.locator('.eyebrow')).toContainText('Круг 2 · 1 из 2');
+  await expect(page.locator('#count')).toHaveText('1');
+  await action(page, 'undo').click();
+  await current(page, 'coast.jpg');
+  await expect(page.locator('.eyebrow')).toContainText('3 из 3');
+  await action(page, 'keep').click();
+  await current(page, 'alps.jpg');
+  await nav(page, 'bin');
+  await expect(page.locator('.item')).toContainText('surf.jpg');
+  await action(page, 'confirm').click();
+  await dialog(page, 'deleted').click();
+  await current(page, 'alps.jpg');
+  await action(page, 'keep').click();
+  await current(page, 'coast.jpg');
+  await action(page, 'keep').click();
+  await current(page, 'alps.jpg');
+  await expect(page.locator('.eyebrow')).toContainText('Круг 3 · 1 из 2');
+  await action(page, 'exit').click();
+  await dialog(page, 'finish').click();
+  await expect(action(page, 'pick')).toBeVisible();
+  expect(await stored(page)).toMatchObject({ deleted: 1, pending: [] });
+});
+
+test('series are optional below the default swipe card', async ({ page }) => {
+  await page.locator('#files').setInputFiles([
+    datedPhoto('alps', 'first.jpg', '2020:02:29'),
+    datedPhoto('alps', 'second.jpg', '2020:02:29'),
+  ]);
+  await expect(action(page, 'compare')).toHaveText('Посмотреть серию · 2');
+  await expect(action(page, 'accept')).toHaveCount(0);
+  await expect(page.locator('dialog')).not.toBeVisible();
+  await action(page, 'compare').click();
+  await expect(page.locator('dialog .strip button')).toHaveCount(2);
+  await dialog(page, 'cancel').last().click();
+  await swipe(page, 122);
+  await expect(page.locator('.eyebrow')).toContainText('2 из 2');
+  await expect(action(page, 'compare')).toHaveCount(0);
+  await expect(page.locator('#count')).toBeHidden();
 });
 
 test('random day starts with a series, preserves decisions across dates and never groups across days', async ({
@@ -230,6 +302,8 @@ test('a series has one recommendation, supports overriding it, and can be undone
   await nav(page, 'bin');
   await expect(page.locator('.item')).toContainText(recommended);
   await nav(page, 'home');
+  await expect(action(page, 'resume')).toHaveText('Итоги разбора');
+  await action(page, 'resume').click();
   await action(page, 'undo').click();
   await current(page, 'Кадр 3.jpg');
   await expect(page.locator('#count')).toBeHidden();
@@ -242,9 +316,10 @@ test('a series has one recommendation, supports overriding it, and can be undone
 test('only confirmed items count, pending thumbnails survive reload and totals accumulate', async ({
   page,
 }) => {
-  await pick(page, 'coast', 'surf');
+  const first = await pick(page, 'coast', 'surf');
+  const second = first === 'coast.jpg' ? 'surf.jpg' : 'coast.jpg';
   await action(page, 'trash').click();
-  await current(page, 'surf.jpg');
+  await current(page, second);
   await action(page, 'trash').click();
   await expect(page.locator('main h2')).toHaveText('Разбор завершён');
   const pending = await stored(page);
@@ -287,7 +362,7 @@ test('only confirmed items count, pending thumbnails survive reload and totals a
     deleted: 2,
     videos: 0,
     pending: [],
-    bytes: statSync(photo('surf')).size + statSync(photo('alps')).size,
+    bytes: pending.pending[1].size + statSync(photo('alps')).size,
   });
   await nav(page, 'bin');
   await expect(page.locator('main h2')).toHaveText('Корзина пуста');
@@ -296,7 +371,8 @@ test('only confirmed items count, pending thumbnails survive reload and totals a
 test('decisions in a stale tab cannot overwrite confirmed history', async ({ page, context }) => {
   const other = await context.newPage();
   await other.goto('./');
-  await pick(other, 'surf', 'alps');
+  const first = await pick(other, 'surf', 'alps');
+  const second = first === 'surf.jpg' ? 'alps.jpg' : 'surf.jpg';
   await pick(page, 'coast');
   await action(page, 'trash').click();
   await action(page, 'bin').click();
@@ -304,13 +380,13 @@ test('decisions in a stale tab cannot overwrite confirmed history', async ({ pag
   await dialog(page, 'deleted').click();
   await expect.poll(async () => (await stored(other))?.deleted).toBe(1);
   await action(other, 'keep').click();
-  await current(other, 'alps.jpg');
+  await current(other, second);
   await expect(other.getByRole('status')).toContainText('другой вкладке');
   await action(other, 'trash').click();
   await action(other, 'bin').click();
   await action(other, 'confirm').click();
   await dialog(other, 'deleted').click();
-  await expect(other.locator('.item')).toContainText('alps.jpg');
+  await expect(other.locator('.item')).toContainText(second);
   expect(await stored(other)).toMatchObject({
     deleted: 1,
     pending: [],

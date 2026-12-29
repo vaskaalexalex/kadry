@@ -27,6 +27,9 @@ let tab = 'home',
 let day = 0,
   current,
   pair;
+let order = [],
+  previousOrder,
+  pass = 1;
 let totals = { deleted: 0, videos: 0, bytes: 0, pending: [] };
 let savedHistory;
 let stale = false;
@@ -82,10 +85,22 @@ function release() {
   demo = false;
   day = 0;
   pair = null;
+  order = [];
+  previousOrder = null;
+  pass = 1;
 }
 function finish() {
   release();
   render('home');
+}
+
+// Shuffle indexes only. File URLs, Rust analysis and basket entries stay valid.
+function shuffle(cards) {
+  for (let i = cards.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [cards[i], cards[j]] = [cards[j], cards[i]];
+  }
+  return cards;
 }
 
 async function start(files, daily = false) {
@@ -103,6 +118,7 @@ async function start(files, daily = false) {
     'Анализируем снимки на устройстве.',
     `<progress value="0" aria-label="Анализ фотографий"></progress>${btn('stop', 'Отменить', 'link')}`,
   );
+  const progress = $('progress');
   try {
     if (!engine) {
       const result = await WebAssembly.instantiate(await (await fetch('./kadry.wasm')).arrayBuffer());
@@ -110,7 +126,7 @@ async function start(files, daily = false) {
     }
     engine.kad_reset();
     const batch = files || (await examples());
-    $('progress').max = batch.length;
+    progress.max = batch.length;
     for (const file of batch) {
       if (cancelled) break;
       const date = !daily
@@ -120,7 +136,7 @@ async function start(files, daily = false) {
           : await fileDay(file);
       const item = await inspect(file, engine, date.day);
       if (item) items.push({ ...item, ...date });
-      $('progress').value++;
+      progress.value++;
     }
     if (cancelled || !items.length) {
       if (!cancelled) toast('Браузер не смог открыть файлы. Попробуйте JPEG, PNG или MP4.');
@@ -128,14 +144,16 @@ async function start(files, daily = false) {
     } else {
       if (items.length < batch.length) toast(`Пропущено недоступных файлов: ${batch.length - items.length}`);
       engine.kad_prepare();
+      order = indices();
       if (daily) day = random(remainingDays());
+      else if (!demo) shuffle(order);
     }
   } catch {
     release();
     toast('Не удалось начать разбор. Обновите страницу и попробуйте ещё раз.');
   } finally {
     loading = false;
-    render('home');
+    render(items.length ? 'review' : 'home');
   }
 }
 
@@ -156,7 +174,7 @@ function series(i = current) {
   return group ? indices().filter((j) => state(j) === 0 && engine.kad_group(j) === group) : [];
 }
 function nextCard() {
-  if (!day) return engine.kad_current();
+  if (!day) return order.find((i) => state(i) === 0) ?? items.length;
   const days = remainingDays();
   if (!days.length) return items.length;
   if (!days.includes(day)) day = random(days);
@@ -200,17 +218,32 @@ function recommendation() {
     <p>Остальные кадры серии попадут в корзину.</p>
   </div>`;
 }
-function review() {
-  if (!items.length) {
-    if (totals.pending.length)
-      return empty(
-        'trash',
-        'В корзине остались файлы',
-        'Проверьте прошлый отбор перед новым разбором. Оригиналы в «Фото» не изменились.',
-        btn('bin', `Проверить корзину · ${bin().length}`),
-      );
-    return welcome;
+function deckTitle() {
+  if (demo) return 'Пример';
+  if (day) return 'Случайный день';
+  return pass === 1 ? 'Случайные кадры' : `Круг ${pass}`;
+}
+function home() {
+  main.innerHTML = welcome;
+  const intro = $('.intro p');
+  const actions = $('.intro .actions');
+  if (loading) {
+    intro.textContent = 'Отменяем загрузку…';
+    actions.innerHTML = '';
+  } else if (items.length) {
+    const left = order.filter((i) => state(i) === 0).length;
+    const n = marked().length;
+    intro.textContent = `${deckTitle()} · Разобрано ${order.length - left} из ${order.length}`;
+    actions.innerHTML =
+      btn('resume', left ? 'Продолжить разбор' : 'Итоги разбора', 'primary', 'cards') +
+      (n ? btn('bin', `Проверить корзину · ${n}`, 'shuffle', 'trash') : '') +
+      (demo || !n ? btn('exit', 'Завершить разбор', 'link') : '');
+  } else if (totals.pending.length) {
+    intro.textContent = 'Проверьте прошлый отбор перед новым разбором. Оригиналы в «Фото» не изменились.';
+    actions.innerHTML = btn('bin', `Проверить корзину · ${totals.pending.length}`, 'primary', 'trash');
   }
+}
+function review() {
   current = nextCard();
   const i = current;
   if (i >= items.length) {
@@ -229,15 +262,15 @@ function review() {
   const group = series();
   const suggest = day && group.length > 1;
   const canPair = day && !suggest && !item.video && partners().length;
-  const ready = indices().filter((j) => state(j) !== 0).length;
+  const ready = order.filter((j) => state(j) !== 0).length;
   const control = (act, label, cls, ico, disabled = '') =>
     `<button class="control" data-action="${act}" ${disabled}><span class="circle ${cls}">${icon(ico)}</span>${label}</button>`;
   return `<section class="deck${day ? ' daily' : ''}${suggest ? ' suggested' : ''}">
     ${
       day
         ? dayHeader(item, ready)
-        : `<div class="row"><span class="eyebrow">${demo ? 'Пример' : 'Разбор'} · ${ready + 1} из ${items.length}</span>${btn('exit', 'Завершить', 'link')}</div>
-    <progress max="${items.length}" value="${ready}" aria-label="Разобрано"></progress>`
+        : `<div class="row"><span class="eyebrow">${deckTitle()} · ${ready + 1} из ${order.length}</span>${btn('exit', 'Завершить', 'link')}</div>
+    <progress max="${order.length}" value="${ready}" aria-label="Разобрано"></progress>`
     }
     <div class="preview">${media(item)}
       ${group.length > 1 && best(group) === i ? `<span class="badge">${icon('star')}Лучший в серии · ${group.length}</span>` : ''}
@@ -248,7 +281,7 @@ function review() {
       suggest
         ? recommendation()
         : `<div class="row details"><span class="truncate">${text(item.name)} · ${mb(item.size)}</span>
-    ${canPair ? btn('pair', 'Сравнить пару', 'link', 'cards') : group.length > 1 ? btn('compare', `Серия · ${group.length}`, 'link', 'cards') : '<span aria-hidden="true" style="height:44px"></span>'}</div>`
+    ${canPair ? btn('pair', 'Сравнить пару', 'link', 'cards') : group.length > 1 ? btn('compare', `Посмотреть серию · ${group.length}`, 'link', 'cards') : '<span aria-hidden="true" style="height:44px"></span>'}</div>`
     }
     <div class="controls">
       ${control('trash', 'В корзину', 'negative', 'trash')}
@@ -292,15 +325,16 @@ function stats() {
     ${btn('home', 'К разбору')}</section>`;
 }
 function render(next = tab) {
-  tab = next;
+  tab = next === 'review' && !items.length ? 'home' : next;
   for (const el of document.querySelectorAll('nav button')) {
-    if (el.dataset.action === tab) el.setAttribute('aria-current', 'page');
+    if (el.dataset.action === (tab === 'review' ? 'home' : tab)) el.setAttribute('aria-current', 'page');
     else el.removeAttribute('aria-current');
   }
-  const n = bin().length;
+  const n = loading ? 0 : bin().length;
   $('#count').hidden = !n;
   $('#count').textContent = n;
-  main.innerHTML = tab === 'home' ? review() : tab === 'bin' ? trash() : stats();
+  if (tab === 'home') home();
+  else main.innerHTML = tab === 'review' ? review() : tab === 'bin' ? trash() : stats();
   if ($('.preview')) bindSwipe($('.preview'));
   window.scrollTo(0, 0);
 }
@@ -342,6 +376,15 @@ function compare(selected) {
 }
 function apply() {
   if (!demo) {
+    if (items.length && !day && engine.kad_cycle_kept()) {
+      previousOrder = order;
+      pass++;
+      order = shuffle(indices().filter((i) => state(i) === 0));
+      if (order[0] === current) {
+        const j = 1 + Math.floor(Math.random() * (order.length - 1));
+        [order[0], order[j]] = [order[j], order[0]];
+      }
+    }
     if (items.length)
       totals.pending = bin().map(({ name, size, video, thumb, i }) => ({ name, size, video, thumb, i }));
     writeHistory(totals, 'Память браузера недоступна. Эти изменения сохранятся только до перезагрузки.');
@@ -400,9 +443,10 @@ function bindSwipe(el) {
 function help() {
   modal(
     'Как пользоваться',
-    `<p><b>Выберите фото и видео.</b> До 200 за раз. Файлы обрабатываются на устройстве. После перезагрузки сохраняются только список корзины, миниатюры и статистика.</p>
+    `<p><b>Выберите фото и видео.</b> В браузере доступны только выбранные файлы, до 200 за раз. Каждый круг показывает их без повторов. Если осталось хотя бы два кадра, они автоматически перемешаются для нового круга. Кадры из корзины в него не попадут.</p>
+  <p>Нажмите «Разбор» или логотип, чтобы вернуться на главную и продолжить позже. После перезагрузки сохраняются только список корзины, миниатюры и статистика.</p>
   <p><b>Смахивайте влево</b>, чтобы отправить кадр в корзину, <b>вправо</b> — чтобы оставить. Также работают кнопки и стрелки клавиатуры.</p>
-  <p><b>Нажмите «Серия»</b>, чтобы сравнить похожие снимки. Звезда отмечает рекомендацию по резкости и свету.</p>
+  <p><b>Нажмите «Посмотреть серию»</b> под кадром, чтобы сравнить похожие снимки. Звезда отмечает рекомендацию по резкости и свету.</p>
   <p><b>Случайный день.</b> Переключайтесь между датами из выбранных файлов. Сначала появятся серии. Сравнить можно и два разных снимка за день.</p>
   <p><b>В Safari</b> оригиналы нужно удалить вручную в «Фото». В версии для iPhone удаление доступно прямо из корзины.</p>
   <p><b>На экран «Домой».</b> В Safari откройте «Поделиться» и выберите «На экран Домой».</p>` +
@@ -411,15 +455,20 @@ function help() {
 }
 document.addEventListener('click', async (e) => {
   const action = e.target.closest('[data-action]')?.dataset.action;
+  if (action === 'home') {
+    if (loading) cancelled = true;
+    return render('home');
+  }
   if (!action || moving || (loading && action !== 'stop')) return;
   const [cmd, arg] = action.split(':');
   const i = Number(arg);
   if (sheet.open && cmd !== 'select') sheet.close();
   switch (cmd) {
-    case 'home':
     case 'bin':
     case 'stats':
       return render(cmd);
+    case 'resume':
+      return render('review');
     case 'help':
       return help();
     case 'stop':
@@ -461,6 +510,11 @@ document.addEventListener('click', async (e) => {
     case 'undo': {
       const before = indices().map(state);
       engine.kad_undo();
+      if (previousOrder && !engine.kad_can_undo()) {
+        order = previousOrder;
+        previousOrder = null;
+        pass--;
+      }
       const restored = before.findIndex((previous, j) => previous !== 0 && state(j) === 0);
       if (day && restored !== -1) day = items[restored].day;
       return apply();
@@ -507,7 +561,7 @@ document.addEventListener('click', async (e) => {
     case 'confirm':
       if (demo) {
         engine.kad_commit();
-        return render('home');
+        return render('review');
       }
       return modal(
         'Удалили в «Фото»?',
@@ -530,7 +584,8 @@ document.addEventListener('click', async (e) => {
         return;
       totals = next;
       engine?.kad_commit();
-      render(items.length ? 'home' : 'stats');
+      previousOrder = null;
+      render(items.length ? 'review' : 'stats');
       toast('Статистика обновлена');
     }
   }

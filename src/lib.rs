@@ -244,6 +244,33 @@ pub extern "C" fn kad_choose(index: u32) -> u32 {
 pub extern "C" fn kad_pair(first: u32, second: u32, keep: u32) -> u32 {
     SESSION.with_borrow_mut(|s| s.pair(first as usize, second as usize, keep))
 }
+/// Web shuffle mode only. Roll the transition into the last decision, so one
+/// undo restores the exact state before the last swipe of the previous pass.
+#[no_mangle]
+pub extern "C" fn kad_cycle_kept() -> u32 {
+    SESSION.with_borrow_mut(|s| {
+        if s.items.iter().any(|i| i.state == PENDING)
+            || s.items.iter().filter(|i| i.state == KEEP).count() < 2
+        {
+            return 0;
+        }
+        let Some(mut boundary) = s.undo.pop() else {
+            return 0;
+        };
+        for (i, item) in s.items.iter_mut().enumerate() {
+            if item.state == KEEP {
+                if !boundary.iter().any(|&(j, _)| i == j) {
+                    boundary.push((i, KEEP));
+                }
+                item.state = PENDING;
+            }
+        }
+        // Bound history to the boundary decision plus the new pass.
+        s.undo.clear();
+        s.undo.push(boundary);
+        1
+    })
+}
 #[no_mangle]
 pub extern "C" fn kad_can_undo() -> u32 {
     SESSION.with_borrow(|s| (!s.undo.is_empty()) as u32)
@@ -308,6 +335,30 @@ mod tests {
     }
     fn kad_best_rust(index: u32) -> u32 {
         kad_best(index)
+    }
+
+    #[test]
+    fn shuffle_cycles_keep_the_bin_and_undo_across_the_boundary() {
+        kad_reset();
+        for _ in 0..4 {
+            kad_add(0, 0, 0);
+        }
+        kad_mark(0, BIN);
+        kad_commit();
+        kad_mark(1, BIN);
+        kad_mark(2, KEEP);
+        assert_eq!(kad_cycle_kept(), 0);
+        kad_mark(3, KEEP);
+        assert_eq!(kad_cycle_kept(), 1);
+        assert_eq!([kad_state(0), kad_state(1)], [DONE, BIN]);
+        assert_eq!([kad_state(2), kad_state(3)], [PENDING, PENDING]);
+        kad_mark(3, BIN);
+        kad_undo();
+        kad_undo();
+        assert_eq!([kad_state(2), kad_state(3)], [KEEP, PENDING]);
+        assert_eq!(kad_can_undo(), 0);
+        kad_mark(3, BIN);
+        assert_eq!(kad_cycle_kept(), 0);
     }
 
     #[test]

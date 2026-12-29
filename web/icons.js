@@ -1,4 +1,6 @@
 const shapes = {
+  calendar:
+    '<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7.5 3v4M16.5 3v4M3 10h18M8 14h.3M12 14h.3M16 14h.3M8 17.5h.3M12 17.5h.3"/>',
   shuffle:
     '<path d="M3 6h2c6 0 7 12 13 12h3m-3-3 3 3-3 3M3 18h2c2.2 0 3.7-1.6 5-3.5m4-5C15.3 7.6 16.8 6 19 6h2m-3-3 3 3-3 3"/>',
   cards:

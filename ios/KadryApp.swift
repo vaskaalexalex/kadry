@@ -35,20 +35,39 @@ struct PrimaryAction: ButtonStyle {
     }
 }
 
-private enum SectionTab { case review, bin, stats }
+private enum SectionTab { case home, review, bin, stats }
 
 private struct RootView: View {
     @EnvironmentObject var model: ReviewModel
     @Environment(\.scenePhase) var phase
-    @State private var tab = SectionTab.review
+    @State private var tab = SectionTab.home
+    @State private var hasNavigated = false
+    @State private var attemptedCycle = false
     @State private var help = false
     @State private var picking = false
     @State private var selection: [PhotosPickerItem] = []
     @State private var ending = false
 
+    // Home is a destination, independent of whether a review is in progress.
+    private func navigate(_ destination: SectionTab) {
+        hasNavigated = true
+        if destination == .home && model.busy && !model.deleting { model.cancel() }
+        tab = destination
+    }
+
+    private func openShuffle() {
+        navigate(.review)
+        if model.shuffleMode {
+            if model.shuffleDone { Task { await model.reshuffle() } }
+            else if model.current >= model.assets.count { Task { await model.continueShuffle() } }
+        } else {
+            Task { await model.startShuffle() }
+        }
+    }
+
     private var header: some View {
         HStack {
-            Button { tab = .review } label: {
+            Button { navigate(.home) } label: {
                 HStack(spacing: 4) {
                     Image("Icon60").resizable().frame(width: 48, height: 48).clipShape(Circle())
                     Text("Кадры").font(.title2.bold()).tracking(-0.9).foregroundStyle(Color.ink)
@@ -64,7 +83,8 @@ private struct RootView: View {
     }
 
     private func tabButton(_ item: SectionTab, _ name: String, _ symbol: String) -> some View {
-        Button { tab = item } label: {
+        let active = tab == item || (item == .home && tab == .review)
+        return Button { navigate(item) } label: {
             VStack(spacing: 4) {
                 Image(systemName: symbol).font(.system(size: 21, weight: .medium))
                     .overlay(alignment: .topTrailing) {
@@ -75,8 +95,8 @@ private struct RootView: View {
                     }
                 Text(name).font(.caption.weight(.medium))
             }.frame(maxWidth: .infinity, minHeight: 52)
-                .foregroundStyle(tab == item ? Color.brand : Color.secondary)
-        }.accessibilityAddTraits(tab == item ? .isSelected : [])
+                .foregroundStyle(active ? Color.brand : Color.secondary)
+        }.accessibilityAddTraits(active ? .isSelected : [])
     }
 
     var body: some View {
@@ -96,15 +116,16 @@ private struct RootView: View {
                     }.padding(40)
                 } else {
                     switch tab {
+                    case .home: home
                     case .review: review
-                    case .bin: BinView { tab = .review }
+                    case .bin: BinView { navigate(model.hasSession ? .review : .home) }
                     case .stats: StatsView()
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
             Divider()
             HStack(spacing: 0) {
-                tabButton(.review, "Разбор", "rectangle.stack")
+                tabButton(.home, "Разбор", "rectangle.stack")
                 tabButton(.bin, "Корзина", "trash")
                 tabButton(.stats, "Статистика", "chart.bar")
             }.padding(.vertical, 6).background(.white)
@@ -123,6 +144,7 @@ private struct RootView: View {
                 model.error = "Часть файлов недоступна. Добавьте их в разрешённую медиатеку."
                 return
             }
+            navigate(.review)
             Task { await model.start(ids: ids) }
         }
         .confirmationDialog("Закончить разбор?", isPresented: $ending, titleVisibility: .visible) {
@@ -135,29 +157,72 @@ private struct RootView: View {
             }
             Button("Закрыть", role: .cancel) {}
         } message: { Text(model.error ?? "") }
-        .task { await model.resume() }
+        .task {
+            await model.resume()
+            // Only auto-start on a cold launch with access already granted.
+            guard !hasNavigated, model.access == .authorized, !model.busy,
+                  model.error == nil, !model.hasPendingBin || model.shuffleMode else { return }
+            if model.hasSession {
+                if model.shuffleMode { navigate(.review) }
+            } else {
+                openShuffle()
+            }
+        }
         .onChange(of: phase) { _, state in
             if state == .active && !picking { Task { await model.resume() } }
+        }
+        .onChange(of: model.shuffleDone) { _, done in
+            if !done { attemptedCycle = false }
+        }
+    }
+
+    private var home: some View {
+        WelcomeView(shuffle: openShuffle, resume: { navigate(.review) },
+                    day: { openBatch(randomDay: true) },
+                    recent: { openBatch(randomDay: false) },
+                    pick: pickAssets, end: {
+                        if model.bin.isEmpty { ending = true }
+                        else { navigate(.bin) }
+                    })
+    }
+
+    private func openBatch(randomDay: Bool) {
+        guard model.bin.isEmpty else { navigate(.bin); return }
+        navigate(.review)
+        Task {
+            if randomDay && model.exhausted { model.resetHistory() }
+            if randomDay { await model.startRandomDay() }
+            else { await model.start() }
+        }
+    }
+
+    private func pickAssets() {
+        guard model.bin.isEmpty else { navigate(.bin); return }
+        hasNavigated = true
+        Task {
+            let status = await model.library.requestAccess()
+            model.refreshAccess()
+            if status == .authorized || status == .limited {
+                picking = true
+            } else {
+                model.error = "Разрешите доступ к «Фото» в настройках iPhone."
+            }
         }
     }
 
     @ViewBuilder private var review: some View {
-        if model.assets.isEmpty {
-            WelcomeView {
+        if model.current < model.assets.count {
+            ReviewView(home: { navigate(.home) }, changeDay: { openBatch(randomDay: true) })
+        } else if model.shuffleMode {
+            shuffleEnd.onAppear {
+                guard model.shuffleDone, !attemptedCycle, model.error == nil else { return }
+                attemptedCycle = true
                 Task {
-                    let status = await model.library.requestAccess()
-                    model.refreshAccess()
-                    if status == .authorized || status == .limited {
-                        picking = true
-                    } else {
-                        model.error = "Разрешите доступ к «Фото» в настройках iPhone."
-                    }
+                    if tab == .review { await model.loopShuffleIfPossible() }
                 }
             }
-        } else if model.current < model.assets.count {
-            ReviewView {
-                if model.bin.isEmpty { ending = true } else { tab = .bin }
-            }
+        } else if !model.hasSession {
+            home
         } else {
             VStack(spacing: 22) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 70)).foregroundStyle(Color.mintCheck)
@@ -173,23 +238,40 @@ private struct RootView: View {
                             Button("Продолжить этот день · \(model.remainingToday)") {
                                 Task { await model.continueDay() }
                             }.buttonStyle(PrimaryAction())
-                            Button("Другой случайный день") { Task { await model.startRandomDay() } }
+                            Button("Другой случайный день") { openBatch(randomDay: true) }
                         } else {
-                            Button { Task { await model.startRandomDay() } } label: {
+                            Button { openBatch(randomDay: true) } label: {
                                 Label("Следующий день", systemImage: "shuffle")
                             }.buttonStyle(PrimaryAction())
                         }
                     } else {
-                        Button("Следующие кадры") { Task { await model.start() } }.buttonStyle(PrimaryAction())
-                        Button("Случайный день") { Task { await model.startRandomDay() } }
+                        Button("Следующие кадры") { openBatch(randomDay: false) }.buttonStyle(PrimaryAction())
                     }
-                    Button("Вернуться на главную") { model.finish() }
                 } else {
-                    Button("Проверить корзину") { tab = .bin }.buttonStyle(PrimaryAction())
+                    Button("Проверить корзину") { navigate(.bin) }.buttonStyle(PrimaryAction())
                 }
+                Button("На главную") { navigate(.home) }
                 if model.canUndo { Button("Отменить последнее") { model.undo() } }
             }.padding(24)
         }
+    }
+
+    private var shuffleEnd: some View {
+        VStack(spacing: 20) {
+            Image(systemName: model.shuffleDone ? "checkmark.circle.fill" : "pause.circle")
+                .font(.system(size: 60)).foregroundStyle(Color.mintCheck)
+            Text(model.shuffleDone ? "Все фото просмотрены" : "Разбор на паузе")
+                .font(.title.bold()).multilineTextAlignment(.center)
+            Text("Разобрано \(model.shuffleCount) · В корзине \(model.bin.count)").foregroundStyle(.secondary)
+            if !model.bin.isEmpty {
+                Button("Проверить корзину") { navigate(.bin) }.buttonStyle(PrimaryAction())
+            }
+            Button(model.shuffleDone ? "Перемешать заново" : "Продолжить свайпы") {
+                openShuffle()
+            }.buttonStyle(.bordered).controlSize(.large)
+            if model.canUndo { Button("Отменить последнее") { model.undo() } }
+            Button("На главную") { navigate(.home) }
+        }.padding(24)
     }
 }
 
@@ -203,29 +285,63 @@ private func openSettings() {
 
 private struct WelcomeView: View {
     @EnvironmentObject var model: ReviewModel
+    let shuffle: () -> Void
+    let resume: () -> Void
+    let day: () -> Void
+    let recent: () -> Void
     let pick: () -> Void
+    let end: () -> Void
+
+    private var shuffleTitle: String {
+        if !model.shuffleMode { return "Случайные фото" }
+        return model.shuffleDone ? "Перемешать заново" : "Продолжить свайпы"
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let side = min(geo.size.width * 0.83, geo.size.height * 0.49, 410)
+            let side = min(geo.size.width * 0.83, geo.size.height * (model.hasSession ? 0.39 : 0.47), 410)
             ScrollView {
                 VStack(spacing: 12) {
-                    Spacer(minLength: 12)
-                    Prints().frame(width: side, height: side * 0.8).padding(.bottom, 14)
-                    Text(model.exhausted ? "Всё разобрано" : "Разбор медиатеки")
+                    Spacer(minLength: 10)
+                    Prints().frame(width: side, height: side * 0.8).padding(.bottom, 12)
+                    Text("Разбор медиатеки")
                         .font(.largeTitle.bold()).tracking(-1.2).foregroundStyle(Color.ink)
                         .lineLimit(1).minimumScaleFactor(0.78)
-                    Text(model.exhausted ? "Среди доступных файлов больше нет новых кадров." :
-                        "Сравнивайте фото одного дня\nи выбирайте лучшие в сериях.")
-                        .foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(3)
-                    Button {
-                        if model.exhausted { model.resetHistory() }
-                        Task { await model.startRandomDay() }
-                    } label: {
-                        Label(model.exhausted ? "Разобрать заново" : "Случайный день", systemImage: "shuffle")
-                    }.buttonStyle(PrimaryAction()).padding(.top, 10)
+                    Text("Влево — в корзину, вправо — оставить.\nСерии можно открыть под снимком.")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(3)
+                    Button(action: shuffle) {
+                        Label(shuffleTitle, systemImage: "shuffle")
+                    }.buttonStyle(PrimaryAction()).padding(.top, 8)
+                    if model.hasSession && !model.shuffleMode {
+                        Button(action: resume) {
+                            Label(model.dayMode ? "Продолжить разбор дня" : "Вернуться к подборке",
+                                  systemImage: "play.fill").font(.subheadline.bold()).frame(minHeight: 40)
+                        }
+                    }
                     HStack(spacing: 10) {
-                        source("Последние", "clock") { Task { await model.start() } }
-                        source("Выбрать", "photo.on.rectangle", action: pick)
+                        Button(action: day) {
+                            source(model.exhausted ? "Разобрать заново" : "Случайный день", "calendar")
+                        }
+                        Menu {
+                            Button(action: recent) { Label("Последние фото и видео", systemImage: "clock") }
+                            Button(action: pick) { Label("Выбрать вручную", systemImage: "photo.on.rectangle") }
+                            if model.hasSession {
+                                Button(action: end) {
+                                    Label(model.bin.isEmpty ? "Закончить разбор" : "Проверить корзину",
+                                          systemImage: model.bin.isEmpty ? "stop.circle" : "trash")
+                                }
+                            }
+                        } label: {
+                            source("Ещё", "ellipsis.circle")
+                        }
+                    }
+                    if model.shuffleMode && model.hasSession {
+                        Text("Разобрано \(model.shuffleCount) · В корзине \(model.bin.count)")
+                            .font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                    }
+                    if model.exhausted && !model.hasSession {
+                        Text("Новых кадров нет. «Разобрать заново» сбросит историю просмотра, статистика удалений сохранится.")
+                            .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     Spacer(minLength: 6)
                     accessInfo.padding(.bottom, 14)
@@ -234,25 +350,23 @@ private struct WelcomeView: View {
         }
     }
 
-    private func source(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(label, systemImage: symbol)
-                .font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.82)
-                .frame(maxWidth: .infinity, minHeight: 50)
-                .background(.white, in: RoundedRectangle(cornerRadius: 16))
-                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.brand.opacity(0.09)))
-        }
+    private func source(_ label: String, _ symbol: String) -> some View {
+        Label(label, systemImage: symbol)
+            .font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.78)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .background(.white, in: RoundedRectangle(cornerRadius: 16))
+            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.brand.opacity(0.09)))
     }
 
     @ViewBuilder private var accessInfo: some View {
         if model.limitedAccess || model.access == .denied || model.access == .restricted {
             Button { openSettings() } label: {
-                Label(model.limitedAccess ? "Только выбранные фото · Изменить" : "Разрешить доступ к «Фото»",
+                Label(model.limitedAccess ? "Выбрать полный доступ к «Фото»" : "Разрешить доступ к «Фото»",
                       systemImage: "gearshape")
                     .font(.footnote.weight(.medium)).frame(minHeight: 44)
             }
         } else {
-            Label(model.access == .authorized ? "Вся медиатека · Анализ на iPhone" : "Для выбора из всех дней разрешите полный доступ к «Фото».",
+            Label(model.access == .authorized ? "Вся медиатека · Анализ на iPhone" : "Для разбора всей медиатеки выберите «Полный доступ» в запросе iOS.",
                   systemImage: "checkmark.shield")
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
@@ -292,12 +406,17 @@ private struct HelpView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Случайные фото") {
+                    Text("Фото идут по одному в случайном порядке. Если вне корзины осталось хотя бы два фото, они перемешаются снова. Для видео выберите «Ещё» → «Последние фото и видео» или «Выбрать вручную».")
+                    Text("Нажмите «Посмотреть серию» под снимком, чтобы сравнить кадры. Если продолжить свайпы, решение коснётся только текущего фото.")
+                    Text("Нажмите «Разбор», значок «Кадры» или крестик, чтобы вернуться на главную. Выбор и корзина сохранятся.")
+                }
                 Section("Случайный день") {
                     Text("Выбираем дату среди ещё не разобранных дней. В паре нажмите на снимок для просмотра, затем оставьте один или оба. Кнопка «По одному» возвращает свайпы.")
                     Text("Кнопка «Другой день» меняет дату. Непросмотренные фото вернутся при следующем разборе этого дня. Сначала подтвердите или верните файлы из корзины.")
                 }
                 Section("Доступ к медиатеке") {
-                    Text("Чтобы открыть все дни, в настройках выберите «Фото» → «Полный доступ». С ограниченным доступом видны только разрешённые фото и видео. Длинные дни разбираются частями.")
+                    Text("Чтобы открыть всю медиатеку, в настройках выберите «Фото» → «Полный доступ». С ограниченным доступом видны только разрешённые фото и видео. Длинные дни разбираются частями.")
                     Button("Изменить доступ в настройках") { openSettings() }
                 }
                 Section("Свайпы и серии") {

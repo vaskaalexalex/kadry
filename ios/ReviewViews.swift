@@ -82,9 +82,11 @@ private func dateText(_ asset: PHAsset) -> String {
 
 struct ReviewView: View {
     @EnvironmentObject var model: ReviewModel
-    let finish: () -> Void
+    let home: () -> Void
+    let changeDay: () -> Void
     @State private var compare: Bool?
     @State private var zoomed = false
+    @State private var displayed: Set<String> = []
     @GestureState private var offset: CGFloat = 0
 
     var body: some View {
@@ -96,8 +98,10 @@ struct ReviewView: View {
             let canCompare = !series.isEmpty || pair.count == 2
             VStack(spacing: 9) {
                 header
-                ProgressView(value: Double(model.processed), total: Double(model.assets.count))
-                if canCompare && (compare ?? model.dayMode) {
+                if !model.shuffleMode {
+                    ProgressView(value: Double(model.processed), total: Double(model.assets.count))
+                }
+                if canCompare && (compare ?? (model.dayMode && series.isEmpty)) {
                     if let best = series.first(where: { model.isBest($0) }) {
                         SeriesView(assets: model.assets, indices: series, best: best).id(item.localIdentifier)
                     } else if pair.count == 2 {
@@ -114,21 +118,24 @@ struct ReviewView: View {
                     }.frame(minHeight: 40).font(.subheadline.weight(.medium))
                 } else {
                     card(item, i)
-                    HStack {
-                        Text(dateText(item)).font(.footnote).foregroundStyle(.secondary)
-                            .lineLimit(1).minimumScaleFactor(0.75)
-                        Spacer()
-                        if canCompare {
-                            Button { compare = true } label: {
-                                Label(series.isEmpty ? "Сравнить пару" : "Серия · \(series.count)",
-                                      systemImage: series.isEmpty ? "rectangle.split.2x1" : "rectangle.stack")
-                                    .font(.subheadline.bold()).lineLimit(1)
+                    if !series.isEmpty {
+                        seriesButton(series)
+                    } else {
+                        HStack {
+                            Text(dateText(item)).font(.footnote).foregroundStyle(.secondary)
+                                .lineLimit(1).minimumScaleFactor(0.75)
+                            Spacer()
+                            if pair.count == 2 {
+                                Button { compare = true } label: {
+                                    Label("Сравнить пару", systemImage: "rectangle.split.2x1")
+                                        .font(.subheadline.bold()).lineLimit(1)
+                                }
                             }
-                        }
-                    }.frame(minHeight: 40)
+                        }.frame(minHeight: 46)
+                    }
                     HStack(spacing: 28) {
                         action("В корзину", "trash", .red) { model.mark(i, keep: false) }
-                            .disabled(model.isProtected(i))
+                            .disabled(model.isProtected(i) || !displayed.contains(item.localIdentifier))
                         action("Назад", "arrow.uturn.backward", .gray, small: true) { model.undo() }
                             .disabled(!model.canUndo)
                         action("Оставить", "checkmark", .mintCheck) { model.mark(i, keep: true) }
@@ -136,34 +143,62 @@ struct ReviewView: View {
                 }
             }
             .padding(.horizontal, 18).padding(.bottom, 10)
-            .onChange(of: model.current) { _, _ in
-                if !model.dayMode { compare = nil }
+            .onChange(of: item.localIdentifier) { _, _ in
+                if compare == true || !model.dayMode { compare = nil }
             }
             .fullScreenCover(isPresented: $zoomed) { Preview(asset: item) }
         }
     }
 
+    private func seriesButton(_ indices: [Int]) -> some View {
+        let thumbnails = indices.prefix(3).map { model.assets[$0] }
+        return Button { compare = true } label: {
+            HStack(spacing: 10) {
+                HStack(spacing: -11) {
+                    ForEach(thumbnails, id: \.localIdentifier) { asset in
+                        AssetView(asset: asset, thumbnail: true)
+                            .frame(width: 28, height: 34)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(.white, lineWidth: 2))
+                    }
+                }.accessibilityHidden(true)
+                Text("Посмотреть серию").font(.subheadline.bold())
+                    .lineLimit(1).minimumScaleFactor(0.8)
+                Spacer(minLength: 0)
+                Text("\(indices.count)").font(.subheadline.weight(.medium))
+                Image(systemName: "chevron.right").font(.caption.bold())
+            }
+            .padding(.horizontal, 12).frame(height: 46)
+            .background(Color.brand.opacity(0.09), in: RoundedRectangle(cornerRadius: 14))
+        }
+    }
+
     private var header: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                if let day = model.reviewDay {
-                    Text(dayTitle(day)).font(.headline).foregroundStyle(Color.ink)
+            if model.shuffleMode {
+                Label("Случайные фото", systemImage: "shuffle")
+                    .font(.subheadline.bold()).foregroundStyle(Color.ink)
+                Spacer(minLength: 0)
+                Text("Разобрано \(model.shuffleCount)").font(.footnote)
+                    .monospacedDigit().foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    if let day = model.reviewDay {
+                        Text(dayTitle(day)).font(.headline).foregroundStyle(Color.ink)
+                    }
+                    Text("Разобрано \(model.processed) из \(model.assets.count)")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("Разобрано \(model.processed) из \(model.assets.count)")
-                    .font(.caption).foregroundStyle(.secondary)
-            }.lineLimit(1).minimumScaleFactor(0.75)
-            Spacer(minLength: 0)
-            Button {
-                if model.bin.isEmpty { Task { await model.startRandomDay() } }
-                else { finish() }
-            } label: {
-                Label(model.dayMode ? "Другой день" : "Случайный день", systemImage: "shuffle")
-                    .font(.footnote.bold()).lineLimit(1).minimumScaleFactor(0.8).frame(minHeight: 44)
+                Spacer(minLength: 0)
+                Button(action: changeDay) {
+                    Label(model.dayMode ? "Другой день" : "Случайный день", systemImage: "shuffle")
+                        .font(.footnote.bold()).frame(minHeight: 44)
+                }
             }
-            Button(action: finish) {
+            Button(action: home) {
                 Image(systemName: "xmark").font(.body.bold()).frame(width: 40, height: 44)
-            }.accessibilityLabel("Завершить разбор")
-        }
+            }.accessibilityLabel("На главную")
+        }.lineLimit(1).minimumScaleFactor(0.75)
     }
 
     private func action(_ text: String, _ symbol: String, _ color: Color, small: Bool = false,
@@ -180,7 +215,21 @@ struct ReviewView: View {
     }
 
     private func card(_ asset: PHAsset, _ i: Int) -> some View {
-        AssetView(asset: asset).id(asset.localIdentifier)
+        // Keep the next preview alive when it moves to the top of the stack.
+        var previews = [asset]
+        if let next = model.assets.indices.dropFirst(i + 1).first(where: { kad_state(UInt32($0)) == 0 }) {
+            previews.append(model.assets[next])
+        }
+        let id = asset.localIdentifier
+        return ZStack {
+            ForEach(previews, id: \.localIdentifier) { preview in
+                let key = preview.localIdentifier
+                AssetView(asset: preview, onReady: { displayed.insert(key) })
+                    .opacity(key == id ? 1 : 0)
+                    .allowsHitTesting(key == id).accessibilityHidden(key != id)
+                    .onDisappear { displayed.remove(key) }
+            }
+        }
             .overlay(alignment: .topLeading) {
                 if model.isBest(i) {
                     Label("Лучший в серии", systemImage: "star.fill").font(.caption.bold())
@@ -211,7 +260,8 @@ struct ReviewView: View {
                 .onEnded { value in
                     let x = value.translation.width
                     guard abs(x) > 68, abs(x) > abs(value.translation.height),
-                          model.assets.indices.contains(i), model.assets[i].localIdentifier == asset.localIdentifier else { return }
+                          displayed.contains(id), model.current == i,
+                          model.assets.indices.contains(i), model.assets[i].localIdentifier == id else { return }
                     model.mark(i, keep: x > 0)
                 })
             .accessibilityLabel("Открыть кадр")

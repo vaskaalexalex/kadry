@@ -52,6 +52,15 @@ final class PHAsset: Equatable {
     func unseen(excluding seen:Set<String>,limit:Int) async throws -> [PHAsset] {
         Array(visible.filter { !seen.contains($0.localIdentifier) }.prefix(limit))
     }
+    func shuffledPhotos(excluding seen: Set<String>) -> ShuffleDeck {
+        catalogScans += 1
+        let photos = visible.filter { $0.mediaType == .image }.sorted {
+            ($0.creationDate ?? .distantPast) < ($1.creationDate ?? .distantPast)
+        }
+        return ShuffleDeck(count: photos.count, excluding: seen, assetAt: { photos[$0] }) { id in
+            photos.filter { $0.burstIdentifier == id }
+        }
+    }
     func availableDays(excluding seen: Set<String>, calendar: Calendar) async throws -> [Date] {
         catalogScans += 1
         let dated = visible.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
@@ -64,7 +73,7 @@ final class PHAsset: Equatable {
         }.sorted { $0.creationDate! < $1.creationDate! }
         return try DaySelection.page(count: dated.count, excluding: seen) { dated[$0] }
     }
-    func rgba(_ a: PHAsset) async throws -> [UInt8] {
+    func rgba(_ a: PHAsset, localOnly: Bool = false) async throws -> [UInt8] {
         analyzedIDs.append(a.localIdentifier)
         try await Task.sleep(for:.milliseconds(wait))
         if unreadable.contains(a.localIdentifier) { throw CocoaError(.fileReadUnknown) }
@@ -149,6 +158,9 @@ final class PHAsset: Equatable {
         await testDays()
         await testPairs()
         await testRestoration()
+        await testShuffle()
+        await testShuffleGroups()
+        await testShuffleCancellation()
         print("Review model integration scenarios passed with Swift, Rust and mock library")
     }
 
@@ -305,5 +317,154 @@ final class PHAsset: Equatable {
         m.mark(m.bin[0], keep: true)
         m.finish()
         precondition(m.deleted == 17 && m.deletedVideos == 3)
+    }
+
+    @MainActor static func waitForPage(_ m: ReviewModel) async {
+        while m.busy { await Task.yield() }
+    }
+
+    @MainActor static func testShuffle() async {
+        let photos = (0..<177).map { PHAsset("random\($0)") }
+        let items = photos + [PHAsset("movie", nil, .video), PHAsset("private", hidden: true)]
+        var m = ReviewModel()
+        m.resetHistory()
+        m.library.items = items
+        m.library.wait = 0
+        m.library.status = .denied
+        await m.startShuffle()
+        precondition(!m.hasSession && m.error != nil && m.library.analyzedIDs.isEmpty)
+        m.library.status = .authorized
+        await m.start(ids: ["movie", "random0", "random1", "random2"])
+        m.mark(0, keep: true)
+        m.mark(1, keep: false)
+        m.mark(2, keep: true)
+        m.library.analyzedIDs = []
+        await m.startShuffle()
+        let basket = { (model: ReviewModel) in Set(model.bin.map { model.assets[$0].localIdentifier }) }
+        var expectedBin: Set<String> = ["random0"]
+        precondition(m.shuffleMode && !m.dayMode && m.hasSession && m.hasPendingBin)
+        precondition(basket(m) == expectedBin && m.seenCount == 2 && m.library.analyzedIDs.count <= 32)
+        var visited: Set<String> = []
+        var checkedUndo = false
+        var last = ""
+        while !m.shuffleDone {
+            precondition(!m.busy && m.assets.indices.contains(m.current))
+            let id = m.assets[m.current].localIdentifier
+            precondition(visited.insert(id).inserted, "Repeated photo before end of cycle")
+            precondition(m.pair.isEmpty && m.series.isEmpty)
+            let keep = visited.count % 3 == 0
+            if !keep { expectedBin.insert(id) }
+            let changedPage = m.current == m.assets.count - 1
+            m.mark(m.current, keep: keep)
+            await waitForPage(m)
+            precondition(m.shuffleCount == visited.count && basket(m) == expectedBin)
+            if changedPage && !checkedUndo {
+                m.undo()
+                precondition(m.assets[m.current].localIdentifier == id && m.shuffleCount == visited.count - 1)
+                m.mark(m.current, keep: keep)
+                await waitForPage(m)
+                checkedUndo = true
+            }
+            if visited.count == 43 {
+                let expectedNext = m.assets[m.current].localIdentifier
+                m = ReviewModel()
+                m.library.items = items
+                m.library.wait = 0
+                await m.resume()
+                precondition(m.assets[m.current].localIdentifier == expectedNext)
+                precondition(basket(m) == expectedBin && m.shuffleCount == 43 && m.shuffleMode)
+                precondition(Set(m.library.analyzedIDs).isDisjoint(with: expectedBin))
+            }
+            last = id
+        }
+        precondition(checkedUndo && visited == Set(photos.dropFirst(2).map(\.localIdentifier)))
+        precondition(m.library.catalogScans == 1, "Use a single snapshot across pages")
+        precondition(m.canUndo && m.library.deletedIDs.isEmpty && m.deleted == 17)
+        await m.loopShuffleIfPossible()
+        precondition(!m.shuffleDone && m.shuffleMode && m.assets[m.current].localIdentifier != last)
+        precondition(basket(m) == expectedBin && m.seenCount == items.count - expectedBin.count - 1)
+        var replayed: Set<String> = []
+        while !m.shuffleDone {
+            let id = m.assets[m.current].localIdentifier
+            precondition(!expectedBin.contains(id) && replayed.insert(id).inserted)
+            m.mark(m.current, keep: true)
+            await waitForPage(m)
+        }
+        precondition(replayed == Set(photos.map(\.localIdentifier)).subtracting(expectedBin))
+        m.library.mode = .cancelled
+        await m.deleteBin()
+        precondition(basket(m) == expectedBin && m.deleted == 17)
+        m.library.mode = .success
+        await m.deleteBin()
+        precondition(m.deleted == 17 + expectedBin.count && m.deletedVideos == 3 && !m.canUndo)
+        precondition(Set(m.library.deletedIDs) == expectedBin)
+        m.finish()
+        precondition(!m.hasSession && !m.shuffleMode)
+        await m.start()
+        precondition(m.exhausted, "Cycling photos must not clear the recent video history")
+    }
+
+    @MainActor static func testShuffleGroups() async {
+        let day = Calendar.current.startOfDay(for: Date())
+        let m = ReviewModel()
+        m.resetHistory()
+        let burst = (0..<5).map { PHAsset("burst\($0)", "one", locked: $0 == 0, date: day) }
+        let nearby = (0..<3).map { PHAsset("scene\($0)", date: day.addingTimeInterval(Double($0))) }
+        m.library.items = burst + nearby + [PHAsset("hidden", hidden: true), PHAsset("denied", date: day)]
+        m.library.status = .limited
+        m.library.permitted = Set((burst + nearby).map(\.localIdentifier))
+        await m.startShuffle()
+        precondition(m.limitedAccess && m.assets.count == 8 && m.pair.isEmpty)
+        for _ in 0..<2 {
+            let system = m.assets[m.current].burstIdentifier != nil
+            let group = m.series
+            precondition(group.count == (system ? 5 : 3))
+            precondition(group.filter { m.isBest($0) }.count == 1)
+            let choice = group.first { !m.isProtected($0) }!
+            m.choose(choice)
+            await waitForPage(m)
+            m.undo()
+            precondition(m.series == group && !m.shuffleDone)
+            m.choose(choice)
+            await waitForPage(m)
+        }
+        precondition(m.shuffleDone && m.bin.count == 5 && m.shuffleCount == 8)
+        precondition(!m.bin.contains(where: m.isProtected))
+        m.library.permitted = Set(m.bin.map { m.assets[$0].localIdentifier })
+        await m.resume()
+        await m.loopShuffleIfPossible()
+        precondition(m.shuffleDone && m.bin.count == 5, "Do not loop a binned-only library")
+        let restored = m.bin[0]
+        m.mark(restored, keep: true)
+        await m.loopShuffleIfPossible()
+        precondition(m.shuffleDone && m.bin.count == 4, "Do not loop one remaining photo")
+        await m.reshuffle()
+        precondition(m.assets.indices.contains(m.current) && !m.shuffleDone && m.bin.count == 4)
+        for i in m.bin { m.mark(i, keep: true) }
+        m.finish()
+    }
+
+    @MainActor static func testShuffleCancellation() async {
+        let m = ReviewModel()
+        m.resetHistory()
+        let photos = (0..<42).map { PHAsset("cloud\($0)") }
+        m.library.items = photos
+        await m.start(ids: ["cloud0"])
+        m.mark(0, keep: false)
+        m.library.wait = 10_000
+        let task = Task { await m.startShuffle() }
+        try? await Task.sleep(for: .milliseconds(50))
+        m.cancel()
+        await task.value
+        precondition(!m.shuffleMode && !m.busy && m.bin == [0] && m.assets == [photos[0]])
+        m.library.wait = 0
+        await m.startShuffle()
+        m.library.status = .limited
+        m.library.permitted = Set(photos.dropFirst().map(\.localIdentifier))
+        await m.resume()
+        precondition(m.bin.isEmpty && m.hasPendingBin)
+        m.library.status = .authorized
+        await m.resume()
+        precondition(m.bin.count == 1 && m.assets[m.bin[0]].localIdentifier == "cloud0")
     }
 }
