@@ -85,9 +85,10 @@ node scripts/serve.mjs
 ```sh
 rustup target add aarch64-apple-ios
 bash scripts/test-model.sh
+bash scripts/test-frames.sh
 bash scripts/build-ios.sh
 ```
 
-Скрипт собирает библиотеку Rust, компилирует SwiftUI с PhotoKit, проверяет arm64 и упаковывает `build/Kadry.ipa` для локального подписания. Интеграционный тест использует искусственную медиатеку и не обращается к личным файлам.
+Скрипт сборки компилирует библиотеку Rust и SwiftUI с PhotoKit, проверяет arm64 и упаковывает `build/Kadry.ipa` для локального подписания. Интеграционный тест использует искусственную медиатеку и не обращается к личным файлам. Проверка 16 вариантов размеров в `test-frames.sh` использует SwiftUI ImageRenderer и выполняется отдельно на Mac с поддержкой Metal.
 
 [Сборка в GitHub Actions](.github/workflows/build.yml) создаёт артефакты `Kadry-iPhone` и `Kadry-web`. Для публикации из `main` в настройках Pages выберите [GitHub Actions](https://docs.github.com/en/pages/getting-started-with-github-pages/configuring-a-publishing-source-for-your-github-pages-site). [Проверка на устройстве](docs/device-check.md) и [источники примеров](docs/images.md).
