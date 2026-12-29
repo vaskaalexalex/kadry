@@ -1,5 +1,5 @@
 const { test, expect } = require('@playwright/test');
-const { statSync } = require('node:fs');
+const { statSync, readFileSync } = require('node:fs');
 const { resolve } = require('node:path');
 
 const photo = (name) => resolve(__dirname, '../web/assets', name + '.jpg');
@@ -22,6 +22,23 @@ async function pick(page, ...names) {
   await current(page, names[0] + '.jpg');
 }
 
+// Inject a tiny little-endian APP1 into a public demo image. The time close to
+// midnight should stay on its capture date even under a different device zone.
+function datedPhoto(asset, name, date) {
+  const jpeg = readFileSync(photo(asset));
+  const exif = Buffer.concat([
+    Buffer.from('ffe1004845786966000049492a0008000000', 'hex'),
+    Buffer.from('010069870400010000001a00000000000000', 'hex'),
+    Buffer.from('010003900200140000002c00000000000000', 'hex'),
+    Buffer.from(date + ' 23:59:59\0'),
+  ]);
+  return {
+    name,
+    mimeType: 'image/jpeg',
+    buffer: Buffer.concat([jpeg.subarray(0, 2), exif, jpeg.subarray(2)]),
+  };
+}
+
 async function swipe(page, dx) {
   const card = page.locator('.preview');
   await card.scrollIntoViewIfNeeded();
@@ -35,6 +52,111 @@ async function swipe(page, dx) {
 test.beforeEach(async ({ page }) => {
   await page.goto('./');
   await expect(action(page, 'pick')).toBeVisible();
+});
+
+test('random day starts with a series, preserves decisions across dates and never groups across days', async ({
+  page,
+}) => {
+  await action(page, 'random').click();
+  await expect(page.locator('dialog')).toContainText('только среди этих файлов');
+  const chooser = page.waitForEvent('filechooser');
+  await dialog(page, 'pick-day').click();
+  await (
+    await chooser
+  ).setFiles([
+    datedPhoto('surf', 'single.jpg', '2020:02:29'),
+    datedPhoto('alps', 'first.jpg', '2020:02:29'),
+    datedPhoto('alps', 'other-day.jpg', '2020:02:31'),
+    datedPhoto('alps', 'second.jpg', '2020:02:29'),
+  ]);
+  const header = page.locator('.day-header');
+  await expect(header).toBeVisible();
+  if ((await header.innerText()).includes('Дата изменения файла')) await action(page, 'shuffle').click();
+  await expect(header).toContainText('29 февраля 2020');
+  await expect(header).toContainText('Дата съёмки');
+  await expect(page.locator('.badge')).toContainText('2');
+  await current(page, 'first.jpg');
+  await action(page, 'accept').click();
+  await current(page, 'single.jpg');
+  await action(page, 'shuffle').click();
+  await current(page, 'other-day.jpg');
+  await expect(header).toContainText('Дата изменения файла');
+  await expect(action(page, 'compare')).toHaveCount(0);
+  await expect(action(page, 'pair')).toHaveCount(0);
+  expect((await stored(page)).pending.map((item) => item.name)).toEqual(['second.jpg']);
+  await action(page, 'undo').click();
+  await current(page, 'first.jpg');
+  await expect(page.locator('#count')).toBeHidden();
+  await action(page, 'compare').click();
+  await expect(page.locator('dialog .note')).toContainText('Резкость и свет');
+  await page.locator('dialog [aria-pressed=false]').click();
+  await dialog(page, 'choose').click();
+  await current(page, 'single.jpg');
+  await action(page, 'keep').click();
+  await current(page, 'other-day.jpg');
+  await expect(action(page, 'shuffle')).toHaveCount(0);
+  await nav(page, 'bin');
+  await expect(page.locator('.item')).toContainText('first.jpg');
+  await action(page, 'confirm').click();
+  await dialog(page, 'deleted').click();
+  await current(page, 'other-day.jpg');
+  expect(await stored(page)).toMatchObject({ deleted: 1, pending: [] });
+});
+
+test('a series on a mixed-source day labels capture dates and modification dates', async ({ page }) => {
+  await action(page, 'random').click();
+  // Give both files a known local modification date regardless of the test runner's clock.
+  await page.locator('#files').evaluate((input) => {
+    input.addEventListener(
+      'change',
+      () => {
+        const transfer = new DataTransfer();
+        for (const file of input.files) {
+          transfer.items.add(
+            new File([file], file.name, {
+              type: file.type,
+              lastModified: new Date(2020, 1, 29, 12).getTime(),
+            }),
+          );
+        }
+        input.files = transfer.files;
+      },
+      { capture: true, once: true },
+    );
+  });
+  const chooser = page.waitForEvent('filechooser');
+  await dialog(page, 'pick-day').click();
+  await (
+    await chooser
+  ).setFiles([
+    datedPhoto('alps', 'capture.jpg', '2020:02:29'),
+    datedPhoto('alps', 'fallback.jpg', '0000:00:00'),
+  ]);
+  await expect(page.locator('.badge')).toContainText('2');
+  await expect(page.locator('.day-header')).toContainText('Даты съёмки и изменения файлов');
+});
+
+test('random-day demo supports both pair choices and undo after automatic day changes', async ({ page }) => {
+  await action(page, 'random').click();
+  await dialog(page, 'demo-day').click();
+  const header = page.locator('.day-header');
+  await expect(header).toBeVisible();
+  if ((await header.innerText()).includes('сентября')) await action(page, 'shuffle').click();
+  await action(page, 'pair').click();
+  await expect(page.locator('dialog .pair img')).toHaveCount(2);
+  await expect(page.locator('dialog .pair [aria-pressed=true] svg')).toHaveCount(1);
+  await dialog(page, 'both').click();
+  await expect(action(page, 'accept')).toBeVisible();
+  await expect(page.locator('#count')).toBeHidden();
+  await action(page, 'undo').click();
+  await action(page, 'pair').click();
+  const recommended = await page.locator('dialog [aria-pressed=true] img').getAttribute('alt');
+  await page.locator('dialog [aria-pressed=false]').click();
+  await dialog(page, 'choose').click();
+  await expect(action(page, 'accept')).toBeVisible();
+  await nav(page, 'bin');
+  await expect(page.locator('.item')).toContainText(recommended);
+  expect(await stored(page)).toBeNull();
 });
 
 test('demo accepts click and keyboard decisions, ignores arrow keys in a dialog, and leaves no history', async ({
@@ -169,6 +291,56 @@ test('only confirmed items count, pending thumbnails survive reload and totals a
   });
   await nav(page, 'bin');
   await expect(page.locator('main h2')).toHaveText('Корзина пуста');
+});
+
+test('decisions in a stale tab cannot overwrite confirmed history', async ({ page, context }) => {
+  const other = await context.newPage();
+  await other.goto('./');
+  await pick(other, 'surf', 'alps');
+  await pick(page, 'coast');
+  await action(page, 'trash').click();
+  await action(page, 'bin').click();
+  await action(page, 'confirm').click();
+  await dialog(page, 'deleted').click();
+  await expect.poll(async () => (await stored(other))?.deleted).toBe(1);
+  await action(other, 'keep').click();
+  await current(other, 'alps.jpg');
+  await expect(other.getByRole('status')).toContainText('другой вкладке');
+  await action(other, 'trash').click();
+  await action(other, 'bin').click();
+  await action(other, 'confirm').click();
+  await dialog(other, 'deleted').click();
+  await expect(other.locator('.item')).toContainText('alps.jpg');
+  expect(await stored(other)).toMatchObject({
+    deleted: 1,
+    pending: [],
+    bytes: statSync(photo('coast')).size,
+  });
+  await other.reload();
+  await nav(other, 'stats');
+  await expect(other.locator('.summary strong')).toHaveText('1');
+});
+
+test('a failed confirmation preserves the basket for a single successful retry', async ({ page }) => {
+  await pick(page, 'coast');
+  await action(page, 'trash').click();
+  await action(page, 'bin').click();
+  await page.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = () => {
+      Storage.prototype.setItem = write;
+      throw new DOMException('Full', 'QuotaExceededError');
+    };
+  });
+  await action(page, 'confirm').click();
+  await dialog(page, 'deleted').click();
+  await expect(page.getByRole('status')).toContainText('Не удалось сохранить статистику');
+  await expect(page.locator('.item')).toContainText('coast.jpg');
+  expect((await stored(page)).deleted).toBe(0);
+  await action(page, 'confirm').click();
+  await dialog(page, 'deleted').click();
+  await expect(page.getByRole('status')).toHaveText('Статистика обновлена');
+  expect(await stored(page)).toMatchObject({ deleted: 1, pending: [] });
 });
 
 test('storage quota failures warn the user and retain the current decisions in memory', async ({ page }) => {

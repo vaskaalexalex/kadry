@@ -1,5 +1,6 @@
 import { icon } from './icons.js';
 import { examples, inspect } from './media.js';
+import { dayLabel, fileDay } from './days.js';
 
 const $ = (selector) => document.querySelector(selector);
 const main = $('#main');
@@ -23,10 +24,17 @@ let engine,
 let tab = 'home',
   timer,
   selection;
+let day = 0,
+  current,
+  pair;
 let totals = { deleted: 0, videos: 0, bytes: 0, pending: [] };
+let savedHistory;
+let stale = false;
 try {
-  const prior = JSON.parse(localStorage.getItem(key));
+  const raw = localStorage.getItem(key);
+  const prior = JSON.parse(raw);
   if (prior) totals = prior;
+  savedHistory = raw;
 } catch {
   toast('Нет доступа к истории. Проверьте настройки браузера.');
 }
@@ -43,14 +51,20 @@ function toast(message) {
   el.hidden = false;
   timer = setTimeout(() => (el.hidden = true), 4000);
 }
-function save() {
-  if (demo) return;
-  if (items.length)
-    totals.pending = bin().map(({ name, size, video, thumb, i }) => ({ name, size, video, thumb, i }));
+function writeHistory(next, failureMessage) {
   try {
-    localStorage.setItem(key, JSON.stringify(totals));
+    const raw = JSON.stringify(next);
+    if (stale || localStorage.getItem(key) !== savedHistory) {
+      stale = true;
+      toast('История изменилась в другой вкладке. Сохранение остановлено. Обновите страницу.');
+      return false;
+    }
+    localStorage.setItem(key, raw);
+    savedHistory = raw;
+    return true;
   } catch {
-    toast('Память браузера недоступна. Эти изменения сохранятся только до перезагрузки.');
+    toast(failureMessage);
+    return false;
   }
 }
 function modal(title, content) {
@@ -66,13 +80,15 @@ function release() {
   engine?.kad_reset();
   items = [];
   demo = false;
+  day = 0;
+  pair = null;
 }
 function finish() {
   release();
   render('home');
 }
 
-async function start(files) {
+async function start(files, daily = false) {
   if (files && (!files.length || files.length > 200)) {
     if (files.length) toast('Выберите до 200 файлов за один раз.');
     return;
@@ -97,8 +113,13 @@ async function start(files) {
     $('progress').max = batch.length;
     for (const file of batch) {
       if (cancelled) break;
-      const item = await inspect(file, engine);
-      if (item) items.push(item);
+      const date = !daily
+        ? {}
+        : demo
+          ? { day: batch.indexOf(file) < 2 ? 20250813 : 20250902, source: 'Пример' }
+          : await fileDay(file);
+      const item = await inspect(file, engine, date.day);
+      if (item) items.push({ ...item, ...date });
       $('progress').value++;
     }
     if (cancelled || !items.length) {
@@ -107,6 +128,7 @@ async function start(files) {
     } else {
       if (items.length < batch.length) toast(`Пропущено недоступных файлов: ${batch.length - items.length}`);
       engine.kad_prepare();
+      if (daily) day = random(remainingDays());
     }
   } catch {
     release();
@@ -117,9 +139,38 @@ async function start(files) {
   }
 }
 
-function series() {
-  const group = engine.kad_group(engine.kad_current());
+function random(values) {
+  return values[Math.floor(Math.random() * values.length)];
+}
+function remainingDays() {
+  return [
+    ...new Set(
+      indices()
+        .filter((i) => state(i) === 0)
+        .map((i) => items[i].day),
+    ),
+  ];
+}
+function series(i = current) {
+  const group = engine.kad_group(i);
   return group ? indices().filter((j) => state(j) === 0 && engine.kad_group(j) === group) : [];
+}
+function nextCard() {
+  if (!day) return engine.kad_current();
+  const days = remainingDays();
+  if (!days.length) return items.length;
+  if (!days.includes(day)) day = random(days);
+  const pending = indices().filter((i) => items[i].day === day && state(i) === 0);
+  for (const i of pending) {
+    const group = series(i);
+    if (group.length > 1) return best(group);
+  }
+  return pending[0];
+}
+function partners() {
+  return indices().filter(
+    (i) => i !== current && state(i) === 0 && !items[i].video && items[i].day === day && series(i).length < 2,
+  );
 }
 function best(group) {
   return (
@@ -133,6 +184,22 @@ function media({ video, url, name, thumb }, cls = '') {
     return `<video class="${cls}" controls playsinline preload="metadata" src="${url}"></video>`;
   return `<img class="${cls}" draggable="false" alt="${text(name)}" src="${url || thumb}">`;
 }
+function dayHeader(item, ready) {
+  const more = remainingDays().length > 1;
+  const mixed = items.some((other) => other.day === day && other.source !== item.source);
+  return `<div class="row day-header"><div>
+    <h2>${dayLabel(day)}</h2><span>${mixed ? 'Даты съёмки и изменения файлов' : item.source}</span></div>
+    ${more ? btn('shuffle', 'Другой день', 'link', 'shuffle') : ''}
+    ${circle('exit', 'Завершить', 'close')}</div>
+    <div class="row day-progress"><progress max="${items.length}" value="${ready}" aria-label="Разобрано"></progress>
+    <span>${ready + 1} из ${items.length}</span></div>`;
+}
+function recommendation() {
+  return `<div class="recommend">
+    <div class="row">${btn('compare', 'Сравнить', 'link', 'cards')}${btn('accept', 'Оставить лучший', 'primary')}</div>
+    <p>Остальные кадры серии попадут в корзину.</p>
+  </div>`;
+}
 function review() {
   if (!items.length) {
     if (totals.pending.length)
@@ -144,7 +211,8 @@ function review() {
       );
     return welcome;
   }
-  const i = engine.kad_current();
+  current = nextCard();
+  const i = current;
   if (i >= items.length) {
     const n = marked().length;
     const kept = indices().filter((j) => state(j) === 1).length;
@@ -159,19 +227,29 @@ function review() {
   }
   const item = items[i];
   const group = series();
+  const suggest = day && group.length > 1;
+  const canPair = day && !suggest && !item.video && partners().length;
   const ready = indices().filter((j) => state(j) !== 0).length;
   const control = (act, label, cls, ico, disabled = '') =>
     `<button class="control" data-action="${act}" ${disabled}><span class="circle ${cls}">${icon(ico)}</span>${label}</button>`;
-  return `<section class="deck">
-    <div class="row"><span class="eyebrow">${demo ? 'Пример' : 'Разбор'} · ${ready + 1} из ${items.length}</span>${btn('exit', 'Завершить', 'link')}</div>
-    <progress max="${items.length}" value="${ready}" aria-label="Разобрано"></progress>
+  return `<section class="deck${day ? ' daily' : ''}${suggest ? ' suggested' : ''}">
+    ${
+      day
+        ? dayHeader(item, ready)
+        : `<div class="row"><span class="eyebrow">${demo ? 'Пример' : 'Разбор'} · ${ready + 1} из ${items.length}</span>${btn('exit', 'Завершить', 'link')}</div>
+    <progress max="${items.length}" value="${ready}" aria-label="Разобрано"></progress>`
+    }
     <div class="preview">${media(item)}
-      ${group.length > 1 && best(group) === i ? `<span class="badge">${icon('star')}Лучший в серии</span>` : ''}
+      ${group.length > 1 && best(group) === i ? `<span class="badge">${icon('star')}Лучший в серии · ${group.length}</span>` : ''}
       <button class="expand" data-action="view:${i}" aria-label="Увеличить">${icon('expand')}</button>
       <div class="sticker discard">${icon('trash')}</div><div class="sticker keep">${icon('check')}</div>
     </div>
-    <div class="row details"><span class="truncate">${text(item.name)} · ${mb(item.size)}</span>
-    ${group.length > 1 ? btn('compare', `Серия · ${group.length}`, 'link', 'cards') : '<span aria-hidden="true" style="height:44px"></span>'}</div>
+    ${
+      suggest
+        ? recommendation()
+        : `<div class="row details"><span class="truncate">${text(item.name)} · ${mb(item.size)}</span>
+    ${canPair ? btn('pair', 'Сравнить пару', 'link', 'cards') : group.length > 1 ? btn('compare', `Серия · ${group.length}`, 'link', 'cards') : '<span aria-hidden="true" style="height:44px"></span>'}</div>`
+    }
     <div class="controls">
       ${control('trash', 'В корзину', 'negative', 'trash')}
       ${control('undo', 'Назад', 'undo', 'undo', engine.kad_can_undo() ? '' : 'disabled')}
@@ -226,27 +304,48 @@ function render(next = tab) {
   if ($('.preview')) bindSwipe($('.preview'));
   window.scrollTo(0, 0);
 }
+function reason(chosen, group) {
+  const second = group
+    .filter((i) => i !== chosen)
+    .sort((a, b) => engine.kad_score(b) - engine.kad_score(a))[0];
+  const sharp = engine.kad_focus(chosen) - engine.kad_focus(second) >= 4;
+  const lit = engine.kad_light(chosen) - engine.kad_light(second) >= 4;
+  if (sharp && lit) return 'Кадр резче, свет ровнее.';
+  if (sharp) return 'На этом кадре лучше видны детали.';
+  if (lit) return 'На этом кадре лучше освещение.';
+  return 'Резкость и свет почти одинаковы.';
+}
 function compare(selected) {
-  const group = series();
-  const recommendation = best(group);
-  selection = selected ?? recommendation;
+  const group = pair || series();
+  const recommended = pair
+    ? engine.kad_score(pair[1]) > engine.kad_score(pair[0])
+      ? pair[1]
+      : pair[0]
+    : best(group);
+  selection = selected ?? recommended;
+  const options = group
+    .map(
+      (i) => `<button aria-pressed="${selection === i}" data-action="select:${i}">
+    <img src="${pair ? items[i].url : items[i].thumb}" alt="${text(items[i].name)}">${i === recommended ? icon('star') : ''}</button>`,
+    )
+    .join('');
   modal(
-    `Серия · ${group.length}`,
-    media(items[selection], 'large compare') +
-      `<div class="strip">${group
-        .map(
-          (i) => `<button aria-pressed="${selection === i}" data-action="select:${i}">
-      <img src="${items[i].thumb}" alt="${text(items[i].name)}">${i === recommendation ? icon('star') : ''}</button>`,
-        )
-        .join('')}</div>
-    <p class="note">${selection === recommendation ? 'Рекомендуем этот кадр по резкости и освещению.' : 'Вы выбрали другой кадр.'} Остальные снимки серии попадут в корзину.</p>` +
+    pair ? dayLabel(day) : `Серия · ${group.length}`,
+    (pair ? '' : media(items[selection], 'large compare')) +
+      `<div class="strip${pair ? ' pair' : ''}">${options}</div>
+    <p class="note"><b>${selection === recommended ? reason(recommended, group) : 'Вы выбрали другой кадр.'}</b>
+    ${pair ? 'Если оставить один кадр, второй попадёт в корзину.' : 'Остальные кадры серии попадут в корзину.'}</p>` +
       btn('choose', 'Оставить выбранный') +
-      btn('cancel', 'Разобрать по одному', 'link'),
+      (pair ? btn('both', 'Оставить оба', 'link') : btn('cancel', 'Разобрать по одному', 'link')),
   );
   sheet.querySelector('[aria-pressed=true]').scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 function apply() {
-  save();
+  if (!demo) {
+    if (items.length)
+      totals.pending = bin().map(({ name, size, video, thumb, i }) => ({ name, size, video, thumb, i }));
+    writeHistory(totals, 'Память браузера недоступна. Эти изменения сохранятся только до перезагрузки.');
+  }
   render();
 }
 
@@ -254,7 +353,7 @@ function decide(keep) {
   const el = $('.preview');
   if (!el || moving) return;
   moving = true;
-  const i = engine.kad_current();
+  const i = current;
   el.dataset.choice = keep ? 'keep' : 'bin';
   const end = () => {
     engine.kad_mark(i, keep ? 1 : 2);
@@ -304,6 +403,7 @@ function help() {
     `<p><b>Выберите фото и видео.</b> До 200 за раз. Файлы обрабатываются на устройстве. После перезагрузки сохраняются только список корзины, миниатюры и статистика.</p>
   <p><b>Смахивайте влево</b>, чтобы отправить кадр в корзину, <b>вправо</b> — чтобы оставить. Также работают кнопки и стрелки клавиатуры.</p>
   <p><b>Нажмите «Серия»</b>, чтобы сравнить похожие снимки. Звезда отмечает рекомендацию по резкости и свету.</p>
+  <p><b>Случайный день.</b> Переключайтесь между датами из выбранных файлов. Сначала появятся серии. Сравнить можно и два разных снимка за день.</p>
   <p><b>В Safari</b> оригиналы нужно удалить вручную в «Фото». В версии для iPhone удаление доступно прямо из корзины.</p>
   <p><b>На экран «Домой».</b> В Safari откройте «Поделиться» и выберите «На экран Домой».</p>` +
       btn('cancel', 'Понятно'),
@@ -327,7 +427,22 @@ document.addEventListener('click', async (e) => {
       return;
     case 'demo':
       return start();
+    case 'random':
+      return modal(
+        'Случайный день',
+        `<p>Выберите до 200 фото и видео. Мы случайно выберем день только среди этих файлов и покажем лучший кадр каждой серии.</p>
+        <p>Для JPEG используем дату съёмки, если она доступна. В остальных случаях берём дату изменения файла. Она может отличаться от даты съёмки.</p>` +
+          btn('pick-day', 'Выбрать фото и видео', 'primary', 'photo') +
+          btn('demo-day', 'Попробовать на примере', 'link', 'play'),
+      );
+    case 'demo-day':
+      return start(null, true);
+    case 'shuffle':
+      day = random(remainingDays().filter((d) => d !== day)) ?? day;
+      return render();
+    case 'pick-day':
     case 'pick':
+      picker.dataset.mode = cmd;
       return picker.click();
     case 'exit':
       if (!demo && marked().length) return render('bin');
@@ -343,15 +458,28 @@ document.addEventListener('click', async (e) => {
       return decide(false);
     case 'keep':
       return decide(true);
-    case 'undo':
+    case 'undo': {
+      const before = indices().map(state);
       engine.kad_undo();
+      const restored = before.findIndex((previous, j) => previous !== 0 && state(j) === 0);
+      if (day && restored !== -1) day = items[restored].day;
       return apply();
+    }
+    case 'accept':
+      engine.kad_choose(current);
+      return apply();
+    case 'pair':
+      pair = [current, random(partners())];
+      return compare();
     case 'compare':
+      pair = null;
       return compare();
     case 'select':
       return compare(i);
+    case 'both':
     case 'choose':
-      engine.kad_choose(selection);
+      if (pair) engine.kad_pair(pair[0], pair[1], cmd === 'both' ? 3 : selection === pair[0] ? 1 : 2);
+      else engine.kad_choose(selection);
       return apply();
     case 'view': {
       const item = items[i] || bin().find((entry) => entry.i === i);
@@ -389,12 +517,19 @@ document.addEventListener('click', async (e) => {
       );
     case 'deleted': {
       const list = bin();
-      totals.deleted += list.length;
-      totals.videos += list.filter((x) => x.video).length;
-      totals.bytes += list.reduce((sum, x) => sum + x.size, 0);
-      totals.pending = [];
+      const next = {
+        deleted: totals.deleted + list.length,
+        videos: totals.videos + list.filter((x) => x.video).length,
+        bytes: totals.bytes + list.reduce((sum, x) => sum + x.size, 0),
+        pending: [],
+      };
+      // Keep the basket intact until the confirmation has been saved successfully.
+      if (
+        !writeHistory(next, 'Не удалось сохранить статистику. Корзина не очищена. Повторите подтверждение.')
+      )
+        return;
+      totals = next;
       engine?.kad_commit();
-      save();
       render(items.length ? 'home' : 'stats');
       toast('Статистика обновлена');
     }
@@ -403,7 +538,7 @@ document.addEventListener('click', async (e) => {
 picker.onchange = () => {
   const batch = [...picker.files];
   picker.value = '';
-  if (batch.length) start(batch);
+  if (batch.length) start(batch, picker.dataset.mode === 'pick-day');
 };
 sheet.onclose = () => {
   if (!sheet.open) sheet.replaceChildren();

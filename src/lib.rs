@@ -16,6 +16,7 @@ struct Item {
     features: Option<Features>,
     locked: bool,
     burst: u32,
+    day: u32,
     series: u32,
     score: u32,
     best: bool,
@@ -30,44 +31,68 @@ struct Session {
 
 impl Session {
     fn prepare(&mut self) {
-        // Explicit PhotoKit burst IDs take precedence over visual similarity.
-        let mut bursts: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
-        let photos = self
-            .items
-            .iter()
-            .map(|i| if i.burst == 0 { i.features } else { None })
-            .collect::<Vec<_>>();
+        // Never join images across day boundaries. Day zero is a manual batch.
+        // Within each day a PhotoKit burst takes precedence over similarity.
+        let mut buckets: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if let Some(features) = &item.features {
+                item.score = features.quality().round() as u32;
+                buckets.entry((item.day, item.burst)).or_default().push(idx);
+            }
+        }
         let mut last = 0;
-        for (idx, (series, score, best)) in group(&photos).into_iter().enumerate() {
-            let item = &mut self.items[idx];
-            item.series = series;
-            item.score = score;
-            item.best = best;
-            last = last.max(series);
-            if item.burst != 0 && item.features.is_some() {
-                bursts.entry(item.burst).or_default().push(idx);
+        for ((_, burst), members) in buckets {
+            if members.len() < 2 {
+                continue;
             }
-        }
-        for members in bursts.values() {
-            let ranks = group(
-                &members
-                    .iter()
-                    .map(|&i| self.items[i].features)
-                    .collect::<Vec<_>>(),
-            );
-            last += 1;
-            let mut first = members[0];
-            for (&idx, (_, score, _)) in members.iter().zip(ranks) {
-                self.items[idx].score = score;
-                if members.len() >= 2 {
+            if burst != 0 {
+                last += 1;
+                let mut best = members[0];
+                for idx in members {
                     self.items[idx].series = last;
+                    if self.items[idx].features.unwrap().quality()
+                        > self.items[best].features.unwrap().quality()
+                    {
+                        best = idx;
+                    }
                 }
-                if score > self.items[first].score {
-                    first = idx;
+                self.items[best].best = true;
+                continue;
+            }
+            let photos: Vec<_> = members.iter().map(|&i| self.items[i].features).collect();
+            let offset = last;
+            for (idx, (series, _, best)) in members.into_iter().zip(group(&photos)) {
+                if series != 0 {
+                    self.items[idx].series = offset + series;
+                    self.items[idx].best = best;
+                    last = last.max(offset + series);
                 }
             }
-            self.items[first].best = members.len() >= 2;
         }
+    }
+
+    fn pair(&mut self, a: usize, b: usize, keep: u32) -> u32 {
+        let eligible = |i| {
+            self.items.get(i).is_some_and(|item: &Item| {
+                item.state == PENDING
+                    && item.features.is_some()
+                    && !item.locked
+                    && (item.series == 0
+                        || !self.items.iter().enumerate().any(|(j, other)| {
+                            i != j && other.series == item.series && other.state == PENDING
+                        }))
+            })
+        };
+        if a == b
+            || !(1..=3).contains(&keep)
+            || !eligible(a)
+            || !eligible(b)
+            || self.items[a].day != self.items[b].day
+        {
+            return 0;
+        }
+        let decision = |bit| if keep & bit != 0 { KEEP } else { BIN };
+        self.change(vec![(a, decision(1)), (b, decision(2))])
     }
 
     fn change(&mut self, actions: Vec<(usize, u32)>) -> u32 {
@@ -139,12 +164,17 @@ pub extern "C" fn kad_pixels() -> *mut u8 {
 }
 #[no_mangle]
 pub extern "C" fn kad_add(image: u32, locked: u32, burst: u32) {
+    kad_add_day(image, locked, burst, 0)
+}
+#[no_mangle]
+pub extern "C" fn kad_add_day(image: u32, locked: u32, burst: u32, day: u32) {
     let features = (image != 0).then(|| PIXELS.with_borrow(|p| analyze(p)));
     SESSION.with_borrow_mut(|s| {
         s.items.push(Item {
             features,
             locked: locked != 0,
             burst,
+            day,
             ..Item::default()
         })
     });
@@ -164,6 +194,30 @@ pub extern "C" fn kad_group(index: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn kad_score(index: u32) -> u32 {
     SESSION.with_borrow(|s| s.items.get(index as usize).map_or(0, |i| i.score))
+}
+fn metric(index: u32, f: impl FnOnce(&Features) -> f32) -> u32 {
+    SESSION.with_borrow(|s| {
+        s.items
+            .get(index as usize)
+            .and_then(|item| item.features.as_ref())
+            .map_or(0, |x| f(x).round() as u32)
+    })
+}
+#[no_mangle]
+pub extern "C" fn kad_focus(index: u32) -> u32 {
+    metric(index, |x| x.focus)
+}
+#[no_mangle]
+pub extern "C" fn kad_light(index: u32) -> u32 {
+    metric(index, |x| x.light)
+}
+#[no_mangle]
+pub extern "C" fn kad_analyzed(index: u32) -> u32 {
+    SESSION.with_borrow(|s| {
+        s.items
+            .get(index as usize)
+            .is_some_and(|item| item.features.is_some()) as u32
+    })
 }
 #[no_mangle]
 pub extern "C" fn kad_best(index: u32) -> u32 {
@@ -185,6 +239,10 @@ pub extern "C" fn kad_mark(index: u32, state: u32) -> u32 {
 #[no_mangle]
 pub extern "C" fn kad_choose(index: u32) -> u32 {
     SESSION.with_borrow_mut(|s| s.choose(index as usize))
+}
+#[no_mangle]
+pub extern "C" fn kad_pair(first: u32, second: u32, keep: u32) -> u32 {
+    SESSION.with_borrow_mut(|s| s.pair(first as usize, second as usize, keep))
 }
 #[no_mangle]
 pub extern "C" fn kad_can_undo() -> u32 {
@@ -250,5 +308,58 @@ mod tests {
     }
     fn kad_best_rust(index: u32) -> u32 {
         kad_best(index)
+    }
+
+    #[test]
+    fn identical_photos_and_bursts_never_merge_across_days() {
+        kad_reset();
+        for day in [1, 2] {
+            for burst in [0, 7, 0, 7] {
+                kad_add_day(1, 0, burst, day);
+            }
+        }
+        kad_prepare();
+        let groups = std::array::from_fn(|i| kad_group(i as u32));
+        assert_eq!(groups, [1, 2, 1, 2, 3, 4, 3, 4]);
+        assert_eq!((0..8).map(kad_best_rust).sum::<u32>(), 4);
+        assert_eq!(kad_choose(1), 1);
+        assert_eq!(
+            [kad_state(1), kad_state(3), kad_state(5)],
+            [KEEP, BIN, PENDING]
+        );
+    }
+
+    #[test]
+    fn pairs_require_two_available_single_photos_of_one_day_and_undo_together() {
+        kad_reset();
+        for (image, locked, burst, day) in [
+            (1, 0, 1, 1),
+            (1, 0, 2, 1),
+            (1, 0, 1, 2),
+            (1, 1, 3, 1),
+            (0, 0, 0, 1),
+            (1, 0, 4, 1),
+            (1, 0, 4, 1),
+        ] {
+            kad_add_day(image, locked, burst, day);
+        }
+        kad_prepare();
+        assert_eq!(
+            [kad_analyzed(0), kad_analyzed(4), kad_analyzed(9)],
+            [1, 0, 0]
+        );
+        for invalid in [0, 2, 3, 4, 5, 6, 7] {
+            assert_eq!(kad_pair(0, invalid, 1), 0);
+        }
+        assert_eq!(kad_pair(0, 1, 0), 0);
+        assert_eq!(kad_pair(0, 1, 4), 0);
+        assert_eq!(kad_can_undo(), 0);
+        for (mask, expected) in [(1, [KEEP, BIN]), (2, [BIN, KEEP]), (3, [KEEP, KEEP])] {
+            assert_eq!(kad_pair(0, 1, mask), 1);
+            assert_eq!([kad_state(0), kad_state(1)], expected);
+            assert_eq!(kad_pair(0, 1, 3), 0);
+            kad_undo();
+            assert_eq!([kad_state(0), kad_state(1)], [PENDING, PENDING]);
+        }
     }
 }

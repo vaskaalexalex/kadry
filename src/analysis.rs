@@ -13,7 +13,14 @@ pub struct Features {
     texture: [f32; CELLS],
     mean: f32,
     variance: f32,
-    quality: f32,
+    pub focus: f32,
+    pub light: f32,
+}
+
+impl Features {
+    pub fn quality(&self) -> f32 {
+        0.65 * self.focus + 0.35 * self.light
+    }
 }
 
 fn square(x: f32) -> f32 {
@@ -26,10 +33,8 @@ pub fn analyze(rgba: &[u8]) -> Features {
     let mut rgb = [[0.0; 3]; CELLS];
     let mut luma_sum = [0.0; CELLS];
     let mut texture = [0.0; CELLS];
-    let mut previous_row = [0.0; SIDE];
-    let mut edge_energy = 0.0;
+    let mut luminance = [0.0; PIXELS];
     let mut clipped = 0;
-    let mut left = 0.0;
 
     let (pixels, _) = rgba.as_chunks::<4>();
     for (i, pixel) in pixels.iter().enumerate() {
@@ -45,14 +50,7 @@ pub fn analyze(rgba: &[u8]) -> Features {
         if !(8.0..=247.0).contains(&luma) {
             clipped += 1;
         }
-        if x > 0 {
-            edge_energy += square(luma - left);
-        }
-        if y > 0 {
-            edge_energy += square(luma - previous_row[x]);
-        }
-        previous_row[x] = luma;
-        left = luma;
+        luminance[i] = luma;
     }
 
     let mean = luma_sum.iter().sum::<f32>() / PIXELS as f32;
@@ -67,9 +65,26 @@ pub fn analyze(rgba: &[u8]) -> Features {
         }
     }
 
-    // RMS gradient rewards detail, with diminishing returns for very sharp edges.
-    let gradient = (edge_energy / (2 * SIDE * (SIDE - 1)) as f32).sqrt();
-    let focus = gradient / (gradient + 12.0);
+    // Sobel gradients average neighbouring pixels. Ignore weak gradients
+    // so sensor grain doesn't automatically outrank real edges in a burst.
+    let mut energy = 0.0;
+    let mut weights = 0.0;
+    for y in 1..SIDE - 1 {
+        for x in 1..SIDE - 1 {
+            let i = y * SIDE + x;
+            let p = &luminance;
+            let diagonal = p[i + SIDE + 1] - p[i - SIDE - 1];
+            let other = p[i - SIDE + 1] - p[i + SIDE - 1];
+            let gx = diagonal + other + 2.0 * (p[i + 1] - p[i - 1]);
+            let gy = diagonal - other + 2.0 * (p[i + SIDE] - p[i - SIDE]);
+            let detail = ((square(gx) + square(gy)) / 64.0 - 16.0).max(0.0);
+            let central = (24..72).contains(&x) && (24..72).contains(&y);
+            let weight = if central { 2.0 } else { 1.0 };
+            energy += weight * detail;
+            weights += weight;
+        }
+    }
+    let gradient = (energy / weights).sqrt();
     let exposure = 1.0 - square((mean - 127.5) / 127.5);
     let range = 1.0 - clipped as f32 / PIXELS as f32;
     Features {
@@ -77,7 +92,8 @@ pub fn analyze(rgba: &[u8]) -> Features {
         texture,
         mean,
         variance: variance / CELLS as f32,
-        quality: (65.0 * focus + 15.0 * exposure + 20.0 * range).clamp(0.0, 100.0),
+        focus: 100.0 * gradient / (gradient + 9.0),
+        light: 100.0 * (3.0 * exposure + 4.0 * range) / 7.0,
     }
 }
 
@@ -112,7 +128,7 @@ pub fn group(images: &[Option<Features>]) -> Vec<(u32, u32, bool)> {
     let mut series: Vec<Vec<(usize, &Features)>> = Vec::new();
     for (i, image) in images.iter().enumerate() {
         let Some(image) = image else { continue };
-        results[i].1 = image.quality.round() as u32;
+        results[i].1 = image.quality().round() as u32;
         // Check all members so a chain of small changes cannot join two
         // unrelated endpoints. Input order resolves ambiguous matches.
         if let Some(matches) = series
@@ -128,7 +144,7 @@ pub fn group(images: &[Option<Features>]) -> Vec<(u32, u32, bool)> {
         let mut best = members[0];
         for &(i, image) in members {
             results[i].0 = id as u32 + 1;
-            if image.quality > best.1.quality {
+            if image.quality() > best.1.quality() {
                 best = (i, image);
             }
         }
@@ -175,6 +191,14 @@ mod tests {
         assert_eq!((r[0].0, r[1].0), (1, 1));
         assert!(r[1].1 > r[0].1 && r[1].2 && !r[0].2);
         assert_eq!(group(&[sharp]), [(0, r[1].1, false)]);
+    }
+
+    #[test]
+    fn low_amplitude_grain_does_not_count_as_detail() {
+        let noise = frame(|x, y| [125 + ((x * 7 + y * 13) % 6) as u8; 3]).unwrap();
+        let detail = frame(|x, _| [if x < 48 { 114 } else { 142 }; 3]).unwrap();
+        assert_eq!(noise.focus, 0.0);
+        assert!(detail.focus > noise.focus && detail.quality() > noise.quality());
     }
 
     #[test]

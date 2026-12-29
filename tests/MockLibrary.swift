@@ -1,16 +1,23 @@
 import Foundation
-enum Access: Equatable {case limited, authorized, denied}
+enum PHAuthorizationStatus: Equatable {case limited, authorized, denied}
 enum Media: Equatable {case image, video}
 final class PHAsset: Equatable {
     let localIdentifier: String
     let burstIdentifier: String?
     let mediaType: Media
     let locked: Bool
-    init(_ id: String, _ burst: String? = nil, _ media: Media = .image, locked: Bool = false) {
+    let creationDate: Date?
+    let isHidden: Bool
+    let brightness: UInt8
+    init(_ id: String, _ burst: String? = nil, _ media: Media = .image, locked: Bool = false,
+         date: Date? = nil, hidden: Bool = false, brightness: UInt8 = 128) {
         localIdentifier = id
         burstIdentifier = burst
         mediaType = media
         self.locked = locked
+        creationDate = date
+        isHidden = hidden
+        self.brightness = brightness
     }
     static func == (lhs: PHAsset, rhs: PHAsset) -> Bool {lhs === rhs}
 }
@@ -21,21 +28,47 @@ final class PHAsset: Equatable {
     func set(_ value: Data, forKey: String) { archive = value }
 }
 @MainActor final class PhotoLibrary {
-    var status = Access.authorized
+    var status = PHAuthorizationStatus.authorized
+    var permitted: Set<String>?
+    var analyzedIDs: [String] = []
+    var catalogScans = 0
+    var unreadable: Set<String> = []
     enum Mode {case cancelled, rejected, success}
     var mode: Mode = .success
     var items = [PHAsset("a","burst",locked:true), PHAsset("b","burst"), PHAsset("c","burst"), PHAsset("d", nil, .video), PHAsset("e")]
     var deletedIDs: [String] = []
     var wait = 5
-    func requestAccess() async -> Access {status}
+    func requestAccess() async -> PHAuthorizationStatus {status}
     func canRemove(_ a: PHAsset) -> Bool {!a.locked}
-    func assets(ids: [String]) -> [PHAsset] {ids.compactMap { id in items.first { $0.localIdentifier == id }}}
+    var visible: [PHAsset] {
+        items.filter {
+            !$0.isHidden && (status == .authorized || (status == .limited && (permitted?.contains($0.localIdentifier) ?? true)))
+        }
+    }
+    func assets(ids: [String]) -> [PHAsset] {
+        let allowed = visible
+        return ids.compactMap { id in allowed.first { $0.localIdentifier == id }}
+    }
     func unseen(excluding seen:Set<String>,limit:Int) async throws -> [PHAsset] {
-        Array(items.filter { !seen.contains($0.localIdentifier) }.prefix(limit))
+        Array(visible.filter { !seen.contains($0.localIdentifier) }.prefix(limit))
+    }
+    func availableDays(excluding seen: Set<String>, calendar: Calendar) async throws -> [Date] {
+        catalogScans += 1
+        let dated = visible.sorted { ($0.creationDate ?? .distantPast) > ($1.creationDate ?? .distantPast) }
+        return try DaySelection.dates(count: dated.count, excluding: seen, calendar: calendar) { dated[$0] }
+    }
+    func dayPage(_ interval: DateInterval, excluding seen: Set<String>) async throws -> DaySelection.Page {
+        let dated = visible.filter {
+            guard let date = $0.creationDate else { return false }
+            return date >= interval.start && date < interval.end
+        }.sorted { $0.creationDate! < $1.creationDate! }
+        return try DaySelection.page(count: dated.count, excluding: seen) { dated[$0] }
     }
     func rgba(_ a: PHAsset) async throws -> [UInt8] {
+        analyzedIDs.append(a.localIdentifier)
         try await Task.sleep(for:.milliseconds(wait))
-        return Array(repeating:UInt8(128),count:96*96*4)
+        if unreadable.contains(a.localIdentifier) { throw CocoaError(.fileReadUnknown) }
+        return Array(repeating:a.brightness,count:96*96*4)
     }
     func delete(ids: [String]) async throws {
         switch mode {
@@ -112,6 +145,165 @@ final class PHAsset: Equatable {
         m.cancel()
         await loadingTask.value
         precondition(m.assets.isEmpty && !m.busy)
+        try testCalendar()
+        await testDays()
+        await testPairs()
+        await testRestoration()
         print("Review model integration scenarios passed with Swift, Rust and mock library")
+    }
+
+    static func testCalendar() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "America/Los_Angeles")!
+        let day = calendar.date(from: DateComponents(year: 2024, month: 3, day: 10))!
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: day)!
+        let input = [
+            PHAsset("hidden", date: tomorrow.addingTimeInterval(86400), hidden: true),
+            PHAsset("next", date: tomorrow), PHAsset("late", date: tomorrow.addingTimeInterval(-1)),
+            PHAsset("early", date: day), PHAsset("seen", date: day.addingTimeInterval(-1)),
+            PHAsset("undated")
+        ]
+        let days = try DaySelection.dates(count: input.count, excluding: ["seen"], calendar: calendar) { input[$0] }
+        precondition(days == [tomorrow, day], "A short DST day must still have a single entry")
+        let large = try DaySelection.dates(count: 100_000, excluding: [], calendar: calendar) {
+            PHAsset(String($0), date: $0 == 0 ? tomorrow : day)
+        }
+        precondition(large == [tomorrow, day], "Candidates are days, not weighted by item count")
+        let burst = try DaySelection.page(count: 100, excluding: []) { PHAsset(String($0), "giant") }
+        precondition(burst.ids.count == 80 && burst.remaining == 20)
+    }
+
+    @MainActor static func testDays() async {
+        // v1.0 stored only IDs, decisions, and counters. No new required keys.
+        Defaults.store.archive = Data(#"{"deleted":17,"deletedVideos":3,"items":[{"id":"a","state":1},{"id":"e","state":2}]}"#.utf8)
+        var m = ReviewModel()
+        await m.resume()
+        precondition(m.deleted == 17 && m.deletedVideos == 3 && m.kept == 1 && m.bin == [1] && !m.dayMode)
+        await m.startRandomDay()
+        precondition(m.bin == [1] && !m.dayMode && m.error != nil)
+        m.mark(1, keep: true)
+        m.finish()
+        m.resetHistory()
+
+        let calendar = Calendar.current
+        let day = calendar.startOfDay(for: Date())
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: day)!
+        let videos = (0..<79).map { PHAsset("v\($0)", nil, .video, date: day.addingTimeInterval(Double($0))) }
+        let burst = (0..<6).map { PHAsset("b\($0)", "one", date: day.addingTimeInterval(Double(80 + $0))) }
+        let items = videos + burst + [PHAsset("tomorrow", date: tomorrow), PHAsset("hidden", date: day, hidden: true), PHAsset("nil")]
+        m.library.items = items
+        m.library.analyzedIDs = []
+        m.library.status = .limited
+        m.library.permitted = Set((videos + burst).map(\.localIdentifier))
+        await m.startRandomDay()
+        precondition(m.limitedAccess && m.reviewDay == day && m.assets == videos && m.remainingToday == 6)
+        precondition(m.library.analyzedIDs.isEmpty, "Do not analyze anything outside the current page")
+        for i in m.assets.indices { m.mark(i, keep: true) }
+        precondition(m.processed == 79)
+        await m.continueDay()
+        precondition(m.reviewDay == day && m.assets == burst && m.remainingToday == 0 && m.seenCount == 79)
+        precondition(m.series.count == 6 && m.pair.isEmpty)
+        m.mark(0, keep: false)
+        await m.continueDay()
+        await m.startRandomDay()
+        precondition(m.assets == burst && m.bin == [0] && m.reviewDay == day)
+        m = ReviewModel()
+        m.library.items = items
+        m.library.status = .limited
+        m.library.permitted = Set((videos + burst).map(\.localIdentifier))
+        await m.resume()
+        precondition(m.reviewDay == day && m.bin == [0] && m.seenCount == 79 && m.processed == 1)
+        precondition(Set(m.library.analyzedIDs) == Set(burst.map(\.localIdentifier)))
+        for i in m.assets.indices { m.mark(i, keep: true) }
+        await m.startRandomDay()
+        precondition(m.exhausted && m.assets.isEmpty && m.seenCount == 85)
+        m.library.status = .authorized
+        m.refreshAccess()
+        precondition(!m.exhausted && !m.limitedAccess)
+        await m.startRandomDay()
+        precondition(m.reviewDay == tomorrow && m.assets.map(\.localIdentifier) == ["tomorrow"])
+        m.finish()
+        m.resetHistory()
+        await m.startRandomDay()
+        precondition(m.reviewDay == day)
+        let scans = m.library.catalogScans
+        await m.startRandomDay()
+        precondition(m.reviewDay == tomorrow && m.library.catalogScans == scans)
+        m.finish()
+        precondition(m.deleted == 17 && m.deletedVideos == 3)
+    }
+
+    @MainActor static func testPairs() async {
+        let day = Calendar.current.startOfDay(for: Date())
+        let m = ReviewModel()
+        m.library.items = [
+            PHAsset("dark", date: day, brightness: 25),
+            PHAsset("light", date: day.addingTimeInterval(1), brightness: 200),
+            PHAsset("locked", locked: true, date: day.addingTimeInterval(2), brightness: 150),
+            PHAsset("video", nil, .video, date: day.addingTimeInterval(3)),
+            PHAsset("unreadable", date: day.addingTimeInterval(4)),
+            PHAsset("burst-A", "series", date: day.addingTimeInterval(5)),
+            PHAsset("burst-B", "series", date: day.addingTimeInterval(6))
+        ]
+        m.library.unreadable = ["unreadable"]
+        await m.startRandomDay()
+        precondition(m.pair == [0,1] && m.processed == 0 && m.bin.isEmpty)
+        precondition(m.analyzed(0) && !m.analyzed(3) && !m.analyzed(4))
+        precondition((0...100).contains(m.score(0)) && m.light(0) != m.light(1) && m.focus(0) == 0)
+        m.comparePair(keeping: 3)
+        precondition(m.processed == 0)
+        m.comparePair(keeping: 1)
+        precondition(m.kept == 1 && m.bin == [0] && m.processed == 2 && m.current == 2 && m.pair.isEmpty)
+        m.undo()
+        precondition(m.pair == [0,1] && m.processed == 0 && !m.canUndo)
+        m.comparePair(keeping: 0)
+        precondition(m.bin == [1] && m.kept == 1)
+        m.undo()
+        m.comparePair(keeping: nil)
+        precondition(m.kept == 2 && m.bin.isEmpty)
+        m.finish()
+        await m.start(ids: ["dark", "light"])
+        precondition(!m.dayMode && m.pair.isEmpty)
+    }
+
+    @MainActor static func testRestoration() async {
+        let day = Calendar.current.startOfDay(for: Date())
+        let next = Calendar.current.date(byAdding: .day, value: 1, to: day)!
+        let photos = (0..<5).map { i in
+            PHAsset("pick\(i)", date: day.addingTimeInterval(Double(i)), brightness: UInt8(40 * i))
+        }
+        var m = ReviewModel()
+        m.finish()
+        m.resetHistory()
+        m.library.items = photos
+        await m.resume()
+        await m.startRandomDay()
+        for _ in 0..<12 {
+            let original = m.pair
+            precondition(original.count == 2 && original[0] == 0)
+            m.comparePair(keeping: original[1])
+            precondition(m.bin == [0] && m.processed == 2)
+            m.undo()
+            precondition(m.pair == original && m.processed == 0)
+        }
+        m.mark(0, keep: false)
+        m.library.status = .limited
+        m.library.permitted = Set(photos.dropFirst().map(\.localIdentifier))
+        await m.resume()
+        precondition(m.bin.isEmpty && m.assets.count == 4 && m.error != nil)
+        await m.deleteBin()
+        precondition(m.library.deletedIDs.isEmpty)
+        m = ReviewModel()
+        m.library.items = photos
+        await m.resume()
+        precondition(m.bin.count == 1 && m.assets[m.bin[0]].localIdentifier == "pick0")
+        m.library.analyzedIDs = []
+        m.library.items[1] = PHAsset("pick1", date: next)
+        await m.resume()
+        precondition(!m.library.analyzedIDs.contains("pick1"))
+        precondition(m.assets.count == 4 && m.reviewDay == day && m.bin.count == 1)
+        m.mark(m.bin[0], keep: true)
+        m.finish()
+        precondition(m.deleted == 17 && m.deletedVideos == 3)
     }
 }

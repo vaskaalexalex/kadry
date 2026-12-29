@@ -853,3 +853,143 @@ dialog::backdrop {
     animation: none !important;
   }
 }
+
+/* Random day */
+.shuffle {
+  min-height: 54px;
+  border-radius: 18px;
+  background: #e4ecff;
+  color: #204ee6;
+  font-size: 17px;
+  border: 1px solid #d5e1ff;
+}
+.shuffle:hover {
+  background: #dce6ff;
+}
+.day-header {
+  gap: 8px;
+}
+.day-header > div {
+  margin-right: auto;
+}
+.day-header h2 {
+  font-size: clamp(17px, 5vw, 22px);
+  letter-spacing: -0.035em;
+}
+.day-header span,
+.day-progress span {
+  color: var(--muted);
+  font-size: 13px;
+}
+.day-header .link {
+  gap: 5px;
+  font-size: 14px;
+  white-space: nowrap;
+}
+.day-header .circle {
+  width: 44px;
+  height: 44px;
+  flex: none;
+}
+.day-progress span {
+  white-space: nowrap;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.daily .preview {
+  height: clamp(210px, 100dvh - 416px - var(--safe) - env(safe-area-inset-top, 0px), 540px);
+}
+.suggested .preview {
+  height: clamp(190px, 100dvh - 463px - var(--safe) - env(safe-area-inset-top, 0px), 510px);
+  min-height: 190px;
+}
+.recommend {
+  padding: 8px;
+  background: white;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+}
+.recommend .row {
+  gap: 4px;
+}
+.recommend .link {
+  flex: 1;
+  gap: 6px;
+  font-size: 15px;
+}
+.recommend .primary {
+  flex: 1.4;
+  font-size: 15px;
+  min-height: 46px;
+  padding: 8px;
+  border-radius: 14px;
+}
+.recommend p {
+  margin-top: 6px;
+  font-size: 13px;
+  text-align: center;
+}
+.strip.pair {
+  gap: 12px;
+}
+.strip.pair button {
+  flex: 1;
+  min-width: 0;
+  background: var(--ink);
+  border-radius: 10px;
+}
+.strip.pair img {
+  width: 100%;
+  height: 29dvh;
+  object-fit: contain;
+}
+.strip.pair svg {
+  background: #131d35ab;
+  border-radius: 50%;
+  padding: 6px;
+  width: 30px;
+  height: 30px;
+}
+@media (max-width: 850px) {
+  .start {
+    gap: clamp(22px, 4dvh, 40px);
+    padding: 20px 0 12px;
+  }
+  .art {
+    width: min(81vw, 36dvh, 400px);
+  }
+  .intro p {
+    margin: 11px 0 21px;
+  }
+  .privacy {
+    margin-bottom: 16px;
+  }
+}
+@media (max-width: 850px) and (max-height: 740px) {
+  .art {
+    width: min(65vw, 29dvh);
+  }
+  .shuffle {
+    min-height: 48px;
+  }
+  .daily .preview {
+    height: clamp(184px, 100dvh - 377px - var(--safe) - env(safe-area-inset-top, 0px), 370px);
+    min-height: 184px;
+  }
+  .suggested .preview {
+    height: clamp(165px, 100dvh - 424px - var(--safe) - env(safe-area-inset-top, 0px), 330px);
+    min-height: 165px;
+  }
+}
+@media (max-width: 365px) {
+  .day-header .link {
+    white-space: normal;
+    width: 75px;
+  }
+  .day-header .link svg {
+    display: none;
+  }
+  .recommend .row button {
+    font-size: 14px;
+  }
+}

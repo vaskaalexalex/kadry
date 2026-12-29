@@ -85,8 +85,13 @@ private struct RootView: View {
             Group {
                 if model.busy {
                     VStack(spacing: 22) {
-                        ProgressView(value: model.deleting ? nil : model.progress)
-                        Text(model.deleting ? "Удаляем из «Фото»…" : "Ищем похожие кадры…").font(.headline)
+                        if model.deleting || model.progress == 0 {
+                            ProgressView()
+                        } else {
+                            ProgressView(value: model.progress)
+                        }
+                        Text(model.deleting ? "Удаляем из «Фото»…" :
+                                (model.progress == 0 ? "Подбираем кадры…" : "Ищем похожие кадры…")).font(.headline)
                         if !model.deleting { Button("Отменить") { model.cancel() } }
                     }.padding(40)
                 } else {
@@ -141,6 +146,7 @@ private struct RootView: View {
             WelcomeView {
                 Task {
                     let status = await model.library.requestAccess()
+                    model.refreshAccess()
                     if status == .authorized || status == .limited {
                         picking = true
                     } else {
@@ -155,10 +161,28 @@ private struct RootView: View {
         } else {
             VStack(spacing: 22) {
                 Image(systemName: "checkmark.circle.fill").font(.system(size: 70)).foregroundStyle(Color.mintCheck)
-                Text("Разбор завершён").font(.title.bold())
+                Text(model.dayMode && model.remainingToday > 0 ? "Подборка разобрана" :
+                        (model.dayMode ? "День разобран" : "Разбор завершён")).font(.title.bold())
+                if let date = model.reviewDay {
+                    Label(dayTitle(date), systemImage: "calendar").font(.headline).foregroundStyle(Color.brand)
+                }
                 Text("Оставлено \(model.kept) · В корзине \(model.bin.count)").foregroundStyle(.secondary)
                 if model.bin.isEmpty {
-                    Button("Следующие кадры") { Task { await model.start() } }.buttonStyle(PrimaryAction())
+                    if model.dayMode {
+                        if model.remainingToday > 0 {
+                            Button("Продолжить этот день · \(model.remainingToday)") {
+                                Task { await model.continueDay() }
+                            }.buttonStyle(PrimaryAction())
+                            Button("Другой случайный день") { Task { await model.startRandomDay() } }
+                        } else {
+                            Button { Task { await model.startRandomDay() } } label: {
+                                Label("Следующий день", systemImage: "shuffle")
+                            }.buttonStyle(PrimaryAction())
+                        }
+                    } else {
+                        Button("Следующие кадры") { Task { await model.start() } }.buttonStyle(PrimaryAction())
+                        Button("Случайный день") { Task { await model.startRandomDay() } }
+                    }
                     Button("Вернуться на главную") { model.finish() }
                 } else {
                     Button("Проверить корзину") { tab = .bin }.buttonStyle(PrimaryAction())
@@ -167,6 +191,10 @@ private struct RootView: View {
             }.padding(24)
         }
     }
+}
+
+func dayTitle(_ date: Date) -> String {
+    date.formatted(Date.FormatStyle().day().month(.wide).year().locale(Locale(identifier: "ru_RU")))
 }
 
 private func openSettings() {
@@ -178,32 +206,55 @@ private struct WelcomeView: View {
     let pick: () -> Void
     var body: some View {
         GeometryReader { geo in
-            let side = min(geo.size.width * 0.83, geo.size.height * 0.57, 410)
+            let side = min(geo.size.width * 0.83, geo.size.height * 0.49, 410)
             ScrollView {
                 VStack(spacing: 12) {
                     Spacer(minLength: 12)
-                    Prints().frame(width: side, height: side * 0.8).padding(.bottom, 20)
+                    Prints().frame(width: side, height: side * 0.8).padding(.bottom, 14)
                     Text(model.exhausted ? "Всё разобрано" : "Разбор медиатеки")
                         .font(.largeTitle.bold()).tracking(-1.2).foregroundStyle(Color.ink)
                         .lineLimit(1).minimumScaleFactor(0.78)
                     Text(model.exhausted ? "Среди доступных файлов больше нет новых кадров." :
-                        "Смахивайте лишнее влево,\nа любимые кадры — вправо.")
+                        "Сравнивайте фото одного дня\nи выбирайте лучшие в сериях.")
                         .foregroundStyle(.secondary).multilineTextAlignment(.center).lineSpacing(3)
                     Button {
                         if model.exhausted { model.resetHistory() }
-                        Task { await model.start() }
+                        Task { await model.startRandomDay() }
                     } label: {
-                        Label(model.exhausted ? "Разобрать заново" : "Разобрать последние", systemImage: "photo.on.rectangle")
+                        Label(model.exhausted ? "Разобрать заново" : "Случайный день", systemImage: "shuffle")
                     }.buttonStyle(PrimaryAction()).padding(.top, 10)
-                    Button(action: pick) {
-                        Label("Выбрать фото и видео", systemImage: "photo")
-                            .font(.headline).frame(minHeight: 44)
+                    HStack(spacing: 10) {
+                        source("Последние", "clock") { Task { await model.start() } }
+                        source("Выбрать", "photo.on.rectangle", action: pick)
                     }
                     Spacer(minLength: 6)
-                    Label("Анализ на устройстве · до 80 за раз", systemImage: "checkmark.shield")
-                        .font(.footnote).foregroundStyle(.secondary).padding(.bottom, 16)
+                    accessInfo.padding(.bottom, 14)
                 }.padding(.horizontal, 22).frame(maxWidth: .infinity).frame(minHeight: geo.size.height)
             }.scrollBounceBehavior(.basedOnSize)
+        }
+    }
+
+    private func source(_ label: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Label(label, systemImage: symbol)
+                .font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.82)
+                .frame(maxWidth: .infinity, minHeight: 50)
+                .background(.white, in: RoundedRectangle(cornerRadius: 16))
+                .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.brand.opacity(0.09)))
+        }
+    }
+
+    @ViewBuilder private var accessInfo: some View {
+        if model.limitedAccess || model.access == .denied || model.access == .restricted {
+            Button { openSettings() } label: {
+                Label(model.limitedAccess ? "Только выбранные фото · Изменить" : "Разрешить доступ к «Фото»",
+                      systemImage: "gearshape")
+                    .font(.footnote.weight(.medium)).frame(minHeight: 44)
+            }
+        } else {
+            Label(model.access == .authorized ? "Вся медиатека · Анализ на iPhone" : "Для выбора из всех дней разрешите полный доступ к «Фото».",
+                  systemImage: "checkmark.shield")
+                .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center)
         }
     }
 }
@@ -241,8 +292,12 @@ private struct HelpView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Случайный день") {
+                    Text("Выбираем дату среди ещё не разобранных дней. В паре нажмите на снимок для просмотра, затем оставьте один или оба. Кнопка «По одному» возвращает свайпы.")
+                    Text("Кнопка «Другой день» меняет дату. Непросмотренные фото вернутся при следующем разборе этого дня. Сначала подтвердите или верните файлы из корзины.")
+                }
                 Section("Доступ к медиатеке") {
-                    Text("Разбирайте до 80 новых кадров за раз или выбирайте их вручную. При ограниченном доступе видны только разрешённые фото и видео.")
+                    Text("Чтобы открыть все дни, в настройках выберите «Фото» → «Полный доступ». С ограниченным доступом видны только разрешённые фото и видео. Длинные дни разбираются частями.")
                     Button("Изменить доступ в настройках") { openSettings() }
                 }
                 Section("Свайпы и серии") {

@@ -3,7 +3,7 @@ const canvas = document.createElement('canvas');
 canvas.width = canvas.height = 96;
 const ctx = canvas.getContext('2d', { willReadFrequently: true, alpha: false });
 
-export async function inspect(file, engine) {
+export async function inspect(file, engine, day = 0) {
   const video = file.type.startsWith('video/') || /\.(mov|mp4|webm|m4v)$/i.test(file.name);
   const url = URL.createObjectURL(file);
   const media = document.createElement(video ? 'video' : 'img');
@@ -37,7 +37,8 @@ export async function inspect(file, engine) {
       ctx.drawImage(media, (w - length) / 2, (h - length) / 2, length, length, 0, 0, 96, 96);
       thumb = canvas.toDataURL('image/jpeg', 0.68);
     }
-    engine.kad_add(video ? 0 : 1, 0, 0);
+    if (day) engine.kad_add_day(video ? 0 : 1, 0, 0, day);
+    else engine.kad_add(video ? 0 : 1, 0, 0);
     return { name: file.name, size: file.size, url, thumb, video };
   } catch {
     URL.revokeObjectURL(url);

@@ -7,6 +7,7 @@ private struct AssetView: View {
     let asset: PHAsset
     var thumbnail = false
     var playable = false
+    var onReady: (() -> Void)?
     @State private var image: UIImage?
     @State private var player: AVPlayer?
     @State private var failure: String?
@@ -48,6 +49,7 @@ private struct AssetView: View {
                     let loaded = try await model.library.image(asset, maxPixel: thumbnail ? 240 : 1800)
                     try Task.checkCancellation()
                     image = loaded
+                    onReady?()
                 }
             } catch {
                 if !Task.isCancelled { failure = "Кадр недоступен. Проверьте доступ к «Фото» и подключение к iCloud." }
@@ -81,47 +83,86 @@ private func dateText(_ asset: PHAsset) -> String {
 struct ReviewView: View {
     @EnvironmentObject var model: ReviewModel
     let finish: () -> Void
-    @State private var comparing = false
+    @State private var compare: Bool?
     @State private var zoomed = false
     @GestureState private var offset: CGFloat = 0
-
-    private var done: Int {
-        model.assets.indices.filter { kad_state(UInt32($0)) != 0 }.count
-    }
 
     var body: some View {
         let i = model.current
         if model.assets.indices.contains(i) {
             let item = model.assets[i]
-            VStack(spacing: 10) {
-                HStack {
-                    Text("Кадр \(done + 1) из \(model.assets.count)").font(.subheadline.bold()).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Завершить", action: finish).frame(minHeight: 40)
-                }
-                ProgressView(value: Double(done), total: Double(model.assets.count))
-                card(item, i)
-                HStack {
-                    Text(dateText(item)).font(.footnote).foregroundStyle(.secondary).lineLimit(1).minimumScaleFactor(0.75)
-                    Spacer()
-                    if !model.series.isEmpty {
-                        Button { comparing = true } label: {
-                            Label("Серия · \(model.series.count)", systemImage: "rectangle.stack")
-                                .font(.subheadline.bold())
-                        }
+            let series = model.series
+            let pair = model.pair
+            let canCompare = !series.isEmpty || pair.count == 2
+            VStack(spacing: 9) {
+                header
+                ProgressView(value: Double(model.processed), total: Double(model.assets.count))
+                if canCompare && (compare ?? model.dayMode) {
+                    if let best = series.first(where: { model.isBest($0) }) {
+                        SeriesView(assets: model.assets, indices: series, best: best).id(item.localIdentifier)
+                    } else if pair.count == 2 {
+                        PairView(assets: model.assets, indices: pair).id(pair)
                     }
-                }.frame(minHeight: 40)
-                HStack(spacing: 28) {
-                    action("В корзину", "trash", .red) { model.mark(i, keep: false) }
-                        .disabled(model.isProtected(i))
-                    action("Назад", "arrow.uturn.backward", .gray, small: true) { model.undo() }
-                        .disabled(!model.canUndo)
-                    action("Оставить", "checkmark", .mintCheck) { model.mark(i, keep: true) }
+                    HStack {
+                        Button { model.undo() } label: {
+                            Label("Назад", systemImage: "arrow.uturn.backward")
+                        }.disabled(!model.canUndo)
+                        Spacer()
+                        Button { compare = false } label: {
+                            Label("По одному", systemImage: "rectangle.portrait")
+                        }
+                    }.frame(minHeight: 40).font(.subheadline.weight(.medium))
+                } else {
+                    card(item, i)
+                    HStack {
+                        Text(dateText(item)).font(.footnote).foregroundStyle(.secondary)
+                            .lineLimit(1).minimumScaleFactor(0.75)
+                        Spacer()
+                        if canCompare {
+                            Button { compare = true } label: {
+                                Label(series.isEmpty ? "Сравнить пару" : "Серия · \(series.count)",
+                                      systemImage: series.isEmpty ? "rectangle.split.2x1" : "rectangle.stack")
+                                    .font(.subheadline.bold()).lineLimit(1)
+                            }
+                        }
+                    }.frame(minHeight: 40)
+                    HStack(spacing: 28) {
+                        action("В корзину", "trash", .red) { model.mark(i, keep: false) }
+                            .disabled(model.isProtected(i))
+                        action("Назад", "arrow.uturn.backward", .gray, small: true) { model.undo() }
+                            .disabled(!model.canUndo)
+                        action("Оставить", "checkmark", .mintCheck) { model.mark(i, keep: true) }
+                    }
                 }
             }
-            .padding(.horizontal, 18).padding(.bottom, 14)
-            .sheet(isPresented: $comparing) { CompareView() }
+            .padding(.horizontal, 18).padding(.bottom, 10)
+            .onChange(of: model.current) { _, _ in
+                if !model.dayMode { compare = nil }
+            }
             .fullScreenCover(isPresented: $zoomed) { Preview(asset: item) }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                if let day = model.reviewDay {
+                    Text(dayTitle(day)).font(.headline).foregroundStyle(Color.ink)
+                }
+                Text("Разобрано \(model.processed) из \(model.assets.count)")
+                    .font(.caption).foregroundStyle(.secondary)
+            }.lineLimit(1).minimumScaleFactor(0.75)
+            Spacer(minLength: 0)
+            Button {
+                if model.bin.isEmpty { Task { await model.startRandomDay() } }
+                else { finish() }
+            } label: {
+                Label(model.dayMode ? "Другой день" : "Случайный день", systemImage: "shuffle")
+                    .font(.footnote.bold()).lineLimit(1).minimumScaleFactor(0.8).frame(minHeight: 44)
+            }
+            Button(action: finish) {
+                Image(systemName: "xmark").font(.body.bold()).frame(width: 40, height: 44)
+            }.accessibilityLabel("Завершить разбор")
         }
     }
 
@@ -178,47 +219,134 @@ struct ReviewView: View {
     }
 }
 
-private struct CompareView: View {
-    @Environment(\.dismiss) var dismiss
+private struct PairView: View {
     @EnvironmentObject var model: ReviewModel
-    @State private var choice: Int?
+    let assets: [PHAsset]
+    let indices: [Int]
+    @State private var loaded: Set<Int> = []
+    @State private var preview: PHAsset?
 
     var body: some View {
-        NavigationStack {
-            if let best = model.series.first(where: { model.isBest($0) }) {
-                let chosen = choice.flatMap { model.series.contains($0) ? $0 : nil } ?? best
-                VStack(spacing: 16) {
-                    AssetView(asset: model.assets[chosen]).id(chosen).clipShape(RoundedRectangle(cornerRadius: 20))
-                    ScrollViewReader { reader in
-                        ScrollView(.horizontal) {
-                            LazyHStack(spacing: 10) {
-                                ForEach(model.series, id: \.self) { i in
-                                    Button { choice = i } label: {
-                                        AssetView(asset: model.assets[i], thumbnail: true).frame(width: 72, height: 85)
-                                            .clipShape(RoundedRectangle(cornerRadius: 10))
-                                            .overlay(RoundedRectangle(cornerRadius: 10)
-                                                .strokeBorder(chosen == i ? Color.brand : Color.clear, lineWidth: 4))
-                                            .overlay(alignment: .topLeading) {
-                                                if best == i {
-                                                    Image(systemName: "star.fill").foregroundStyle(.yellow).shadow(radius: 2).padding(5)
-                                                }
-                                            }
-                                    }.id(i).accessibilityLabel("Кадр \(i + 1)")
-                                }
+        VStack(spacing: 12) {
+            Text("Какой снимок оставить?").font(.headline).foregroundStyle(Color.ink)
+            HStack(spacing: 10) {
+                ForEach(Array(indices.enumerated()), id: \.element) { n, i in
+                    let asset = assets[i]
+                    VStack(spacing: 10) {
+                        AssetView(asset: asset, onReady: { loaded.insert(i) })
+                            .clipShape(RoundedRectangle(cornerRadius: 18))
+                            .overlay(alignment: .topLeading) {
+                                Text("\(n + 1)").font(.headline).foregroundStyle(.white)
+                                    .frame(width: 30, height: 30).background(.black.opacity(0.55), in: Circle()).padding(8)
                             }
-                        }.frame(height: 90).onAppear { reader.scrollTo(chosen, anchor: .center) }
-                    }
-                    Text("Звезда отмечает лучший кадр по резкости и свету. Остальные незащищённые кадры серии попадут в корзину.")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    Button("Оставить выбранный") {
-                        model.choose(chosen)
-                        dismiss()
-                    }.buttonStyle(PrimaryAction())
-                }.padding().navigationTitle("Серия · \(model.series.count)")
-                    .navigationBarTitleDisplayMode(.inline).toolbar { Button("Закрыть") { dismiss() } }
-            } else {
-                Button("К разбору") { dismiss() }
+                            .contentShape(Rectangle()).onTapGesture { preview = asset }
+                            .accessibilityLabel("Увеличить снимок \(n + 1)").accessibilityAddTraits(.isButton)
+                            .layoutPriority(-1)
+                        Button {
+                            if indices == model.pair && assets == model.assets { model.comparePair(keeping: i) }
+                        } label: {
+                            Text("Оставить \(n + 1)").frame(maxWidth: .infinity, minHeight: 34)
+                                .font(.subheadline.bold()).lineLimit(1).minimumScaleFactor(0.8)
+                        }
+                        .buttonStyle(.borderedProminent).disabled(loaded.count < 2)
+                    }.frame(maxWidth: .infinity)
+                }
             }
+            Text("Другой снимок попадёт в корзину.").font(.footnote).foregroundStyle(.secondary)
+            Button {
+                if indices == model.pair && assets == model.assets { model.comparePair(keeping: nil) }
+            } label: {
+                Label("Оставить оба", systemImage: "checkmark.circle")
+                    .font(.headline).frame(maxWidth: .infinity, minHeight: 44)
+                    .background(.white, in: RoundedRectangle(cornerRadius: 15))
+            }
+        }
+        .fullScreenCover(isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } })) {
+            if let preview { Preview(asset: preview) }
+        }
+    }
+}
+
+private struct SeriesView: View {
+    @EnvironmentObject var model: ReviewModel
+    let assets: [PHAsset]
+    let indices: [Int]
+    let best: Int
+    @State private var choice: Int?
+    @State private var ready: Int?
+    @State private var zoomed = false
+
+    private var chosen: Int {
+        choice.flatMap { indices.contains($0) ? $0 : nil } ?? best
+    }
+
+    private var reason: String {
+        guard let next = indices.filter({ $0 != best }).max(by: { model.score($0) < model.score($1) })
+        else { return "Рекомендация" }
+        let sharper = model.focus(best) - model.focus(next) >= 4
+        let betterLight = model.light(best) - model.light(next) >= 4
+        if sharper && betterLight { return "Выше резкость и лучше свет" }
+        if sharper { return "Выше резкость" }
+        if betterLight { return "Лучше свет" }
+        return "Резкость и свет близки"
+    }
+
+    var body: some View {
+        let i = chosen
+        let asset = assets[i]
+        let protected = indices.filter { $0 != i && model.isProtected($0) }.count
+        let removed = indices.count - protected - 1
+        VStack(spacing: 10) {
+            HStack {
+                Text("Серия · \(indices.count)").font(.subheadline.bold())
+                Spacer()
+                Button { choice = best } label: {
+                    Label(i == best ? reason : "Показать лучший", systemImage: "star.fill")
+                        .font(.footnote.weight(.semibold))
+                }
+            }.lineLimit(1).minimumScaleFactor(0.8)
+            AssetView(asset: asset, onReady: { ready = i }).id(asset.localIdentifier)
+                .clipShape(RoundedRectangle(cornerRadius: 20))
+                .contentShape(Rectangle()).onTapGesture { zoomed = true }
+                .accessibilityLabel("Увеличить выбранный кадр").accessibilityAddTraits(.isButton)
+                .layoutPriority(-1)
+            thumbnails
+            Text("В корзину · \(removed)" + (protected > 0 ? "    Защищено · \(protected)" : ""))
+                .font(.footnote).foregroundStyle(.secondary)
+            Button(i == best ? "Оставить лучший" : "Оставить выбранный") {
+                if indices == model.series && assets == model.assets { model.choose(i) }
+            }.buttonStyle(PrimaryAction()).disabled(ready != i).opacity(ready == i ? 1 : 0.5)
+        }
+        .fullScreenCover(isPresented: $zoomed) { Preview(asset: asset) }
+    }
+
+    private var thumbnails: some View {
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(Array(indices.enumerated()), id: \.element) { n, i in
+                        Button { choice = i } label: {
+                            AssetView(asset: assets[i], thumbnail: true).frame(width: 60, height: 66)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .overlay(RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(chosen == i ? Color.brand : Color.clear, lineWidth: 3))
+                                .overlay(alignment: .topLeading) {
+                                    if i == best || model.isProtected(i) {
+                                        Image(systemName: i == best ? "star.fill" : "lock.fill")
+                                            .font(.caption.bold()).foregroundStyle(i == best ? Color.yellow : Color.white)
+                                            .shadow(radius: 2).padding(5)
+                                    }
+                                }
+                        }
+                        .id(i).accessibilityLabel(i == best ? "Рекомендуемый кадр \(n + 1)" : "Кадр \(n + 1)")
+                        .accessibilityAddTraits(i == chosen ? .isSelected : [])
+                    }
+                }
+            }.frame(height: 66)
+                .onAppear { reader.scrollTo(chosen, anchor: .center) }
+                .onChange(of: chosen) { _, i in
+                    withAnimation { reader.scrollTo(i, anchor: .center) }
+                }
         }
     }
 }

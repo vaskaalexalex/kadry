@@ -1,4 +1,6 @@
 const shapes = {
+  shuffle:
+    '<path d="M3 6h2c6 0 7 12 13 12h3m-3-3 3 3-3 3M3 18h2c2.2 0 3.7-1.6 5-3.5m4-5C15.3 7.6 16.8 6 19 6h2m-3-3 3 3-3 3"/>',
   cards:
     '<path d="M5.5 18.5 3 18a1.8 1.8 0 0 1-1.3-2.2l3-12A2 2 0 0 1 7 2.4l6 1.5"/><rect x="8" y="5" width="13" height="16" rx="2.8" transform="rotate(7 14 13)"/>',
   trash:

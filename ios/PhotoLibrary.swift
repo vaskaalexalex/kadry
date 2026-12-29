@@ -20,7 +20,7 @@ final class PhotoLibrary {
         [.authorized, .limited].contains(status)
     }
 
-    private func fetchOptions() -> PHFetchOptions {
+    private nonisolated static func fetchOptions() -> PHFetchOptions {
         let options = PHFetchOptions()
         options.includeHiddenAssets = false
         options.includeAllBurstAssets = true
@@ -36,7 +36,7 @@ final class PhotoLibrary {
     // which unreviewed item starts the next page.
     func unseen(excluding seen: Set<String>, limit: Int) async throws -> [PHAsset] {
         guard hasAccess, limit > 0 else { return [] }
-        let options = fetchOptions()
+        let options = Self.fetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         let result = PHAsset.fetchAssets(with: options)
         var page: [PHAsset] = []
@@ -54,13 +54,36 @@ final class PhotoLibrary {
 
     func assets(ids: [String]) -> [PHAsset] {
         guard hasAccess, !ids.isEmpty else { return [] }
-        let result = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: fetchOptions())
+        let result = PHAsset.fetchAssets(withLocalIdentifiers: ids, options: Self.fetchOptions())
         var index: [String: PHAsset] = [:]
         for i in 0..<result.count {
             let asset = result.object(at: i)
             if !asset.isHidden { index[asset.localIdentifier] = asset }
         }
         return ids.compactMap { index[$0] }
+    }
+
+    // Both queries run on Swift's concurrent executor. Only calendar dates and
+    // a bounded page of identifiers cross back to the main actor.
+    nonisolated func availableDays(excluding seen: Set<String>, calendar: Calendar) async throws -> [Date] {
+        try Task.checkCancellation()
+        let options = Self.fetchOptions()
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
+        let result = PHAsset.fetchAssets(with: options)
+        return try DaySelection.dates(count: result.count, excluding: seen, calendar: calendar) {
+            result.object(at: $0)
+        }
+    }
+
+    nonisolated func dayPage(_ interval: DateInterval, excluding seen: Set<String>) async throws -> DaySelection.Page {
+        try Task.checkCancellation()
+        let options = Self.fetchOptions()
+        let dateFilter = NSPredicate(format: "creationDate >= %@ AND creationDate < %@",
+                                     interval.start as NSDate, interval.end as NSDate)
+        options.predicate = NSCompoundPredicate(andPredicateWithSubpredicates: [options.predicate, dateFilter].compactMap { $0 })
+        options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: true)]
+        let result = PHAsset.fetchAssets(with: options)
+        return try DaySelection.page(count: result.count, excluding: seen) { result.object(at: $0) }
     }
 
     func image(_ asset: PHAsset, maxPixel: Int = 1600) async throws -> UIImage {

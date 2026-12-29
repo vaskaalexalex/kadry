@@ -4,6 +4,67 @@ import Foundation
 import Photos
 #endif
 
+// Discovery and pagination use PhotoKit metadata only. The array of dates is
+// intentionally unweighted: a day with one photo gets the same chance as 500.
+enum DaySelection {
+    struct Page {
+        let ids: [String]
+        let remaining: Int
+    }
+
+    /// Input must be ordered newest first. Convert one timestamp per eligible
+    /// day, and avoid building an array of all accessible media or identifiers.
+    static func dates(count: Int, excluding seen: Set<String>, calendar: Calendar,
+                      assetAt: (Int) -> PHAsset) throws -> [Date] {
+        var dates: [Date] = []
+        for start in stride(from: 0, to: count, by: 256) {
+            try Task.checkCancellation()
+            autoreleasepool {
+                for i in start..<min(start + 256, count) {
+                    let asset = assetAt(i)
+                    guard let date = asset.creationDate else { continue }
+                    if let newest = dates.last, date >= newest { continue }
+                    if asset.isHidden || (!seen.isEmpty && seen.contains(asset.localIdentifier)) { continue }
+                    dates.append(calendar.startOfDay(for: date))
+                }
+            }
+        }
+        return dates
+    }
+
+    /// Group by burst even if timestamps interleave. Count the entire day, but
+    /// retain only groups starting in the first 80. Defer a burst that would
+    /// straddle the boundary, except when the burst alone exceeds the limit.
+    static func page(count: Int, excluding seen: Set<String>, assetAt: (Int) -> PHAsset) throws -> Page {
+        let limit = 80
+        var total = 0
+        var groups: [[String]] = []
+        var bursts: [String: Int] = [:]
+        for start in stride(from: 0, to: count, by: 256) {
+            try Task.checkCancellation()
+            autoreleasepool {
+                for i in start..<min(start + 256, count) {
+                    let asset = assetAt(i)
+                    guard !asset.isHidden, !seen.contains(asset.localIdentifier) else { continue }
+                    if let burst = asset.burstIdentifier, let index = bursts[burst] {
+                        if groups[index].count < limit { groups[index].append(asset.localIdentifier) }
+                    } else if total < limit {
+                        if let burst = asset.burstIdentifier { bursts[burst] = groups.count }
+                        groups.append([asset.localIdentifier])
+                    }
+                    total += 1
+                }
+            }
+        }
+        var ids: [String] = []
+        for group in groups {
+            guard ids.count + group.count <= limit else { break }
+            ids.append(contentsOf: group)
+        }
+        return Page(ids: ids, remaining: total - ids.count)
+    }
+}
+
 /// One model owns the main-thread Rust review engine for the app's lifetime.
 @MainActor
 final class ReviewModel: ObservableObject {
@@ -13,6 +74,10 @@ final class ReviewModel: ObservableObject {
     @Published private(set) var bin: [Int] = []
     @Published private(set) var kept = 0
     @Published private(set) var series: [Int] = []
+    @Published private(set) var pair: [Int] = []
+    @Published private(set) var processed = 0
+    @Published private(set) var remainingToday = 0
+    @Published private(set) var access: PHAuthorizationStatus
     @Published private(set) var busy = false
     @Published private(set) var deleting = false
     @Published private(set) var progress = 0.0
@@ -28,6 +93,14 @@ final class ReviewModel: ObservableObject {
         var items: [Entry] = []
         var deleted = 0
         var deletedVideos = 0
+        // Optional additions keep previously saved v1.0 sessions decodable.
+        var day: Date?
+        var lastDay: Date?
+        var deferredBin: [String]?
+    }
+
+    private enum Source {
+        case recent, selection([String]), random, next(Date)
     }
 
     private static let archiveKey = "kadry.review.v1"
@@ -41,15 +114,21 @@ final class ReviewModel: ObservableObject {
     @Published private var archive = Archive()
     @Published private var seen: Set<String> = []
     private var loading: Task<Void, Never>?
-    private var undoDepth = 0
+    private var undoPairs: [[Int]] = []
     private var recommended: Int?
+    private var dayCandidates: [Date]?
 
     var deleted: Int { archive.deleted }
     var deletedVideos: Int { archive.deletedVideos }
+    var reviewDay: Date? { archive.day }
+    var dayMode: Bool { reviewDay != nil }
+    var limitedAccess: Bool { access == .limited }
     var seenCount: Int { seen.count }
-    var canUndo: Bool { !busy && undoDepth > 0 && kad_can_undo() != 0 }
+    var canUndo: Bool { !busy && !undoPairs.isEmpty && kad_can_undo() != 0 }
+    private var hasSavedQueue: Bool { !archive.items.isEmpty || archive.deferredBin?.isEmpty == false }
 
     init() {
+        access = library.status
         do {
             if let data = defaults.data(forKey: Self.archiveKey) {
                 archive = try JSONDecoder().decode(Archive.self, from: data)
@@ -64,27 +143,90 @@ final class ReviewModel: ObservableObject {
 
     func isBest(_ i: Int) -> Bool { recommended == i }
 
+    func score(_ i: Int) -> Int {
+        assets.indices.contains(i) ? Int(kad_score(UInt32(i))) : 0
+    }
+
+    func focus(_ i: Int) -> Int {
+        assets.indices.contains(i) ? Int(kad_focus(UInt32(i))) : 0
+    }
+
+    func light(_ i: Int) -> Int {
+        assets.indices.contains(i) ? Int(kad_light(UInt32(i))) : 0
+    }
+
+    func analyzed(_ i: Int) -> Bool {
+        assets.indices.contains(i) && kad_analyzed(UInt32(i)) != 0
+    }
+
+    func refreshAccess() {
+        // The authorized subset may have changed without a status change.
+        access = library.status
+        dayCandidates = nil
+        exhausted = false
+    }
+
     func isProtected(_ i: Int) -> Bool {
         !assets.indices.contains(i) || !library.canRemove(assets[i])
     }
 
     /// Check existing access only. Launching the app must never display a system prompt.
     func resume() async {
-        guard !busy, !archive.items.isEmpty else { return }
-        guard [.authorized, .limited].contains(library.status) else {
+        refreshAccess()
+        guard !busy, hasSavedQueue else { return }
+        guard [.authorized, .limited].contains(access) else {
             // Keep the saved queue for when access is restored.
             clearMemory()
             error = "Чтобы продолжить разбор, разрешите доступ к «Фото» в настройках."
             return
         }
-        let restored = library.assets(ids: archive.items.map(\.id))
-        if !assets.isEmpty, restored == assets { return }
         await load { [self] in
-            try await prepare(restored, restoring: archive.items)
+            try await restore()
         }
     }
 
     func start(ids: [String]? = nil) async {
+        await begin(ids.map(Source.selection) ?? .recent)
+    }
+
+    func startRandomDay() async {
+        await begin(.random)
+    }
+
+    func continueDay() async {
+        guard let day = reviewDay else { return }
+        await begin(.next(day))
+    }
+
+    private func restore() async throws {
+        let day = archive.items.isEmpty ? nil : reviewDay
+        var known: Set<String> = []
+        let entries = (archive.items + (archive.deferredBin ?? []).map { Entry(id: $0, state: 2) })
+            .filter { known.insert($0.id).inserted }
+        let restored = matchingDay(library.assets(ids: entries.map(\.id)), day: day)
+        var remaining = 0
+        if let day, let interval = Calendar.current.dateInterval(of: .day, for: day) {
+            let excluding = seen.union(known)
+            let page = try await library.dayPage(interval, excluding: excluding)
+            remaining = page.ids.count + page.remaining
+        }
+        if !assets.isEmpty, restored == assets {
+            remainingToday = remaining
+            return
+        }
+        try await prepare(restored, restoring: entries, day: day, remaining: remaining)
+    }
+
+    private func matchingDay(_ items: [PHAsset], day: Date?) -> [PHAsset] {
+        guard let day else { return items }
+        let calendar = Calendar.current
+        return items.filter { asset in
+            guard let date = asset.creationDate else { return false }
+            return calendar.isDate(date, inSameDayAs: day)
+        }
+    }
+
+    private func begin(_ source: Source) async {
         guard !busy else { return }
         error = nil
         if !assets.isEmpty {
@@ -93,21 +235,30 @@ final class ReviewModel: ObservableObject {
         }
         await load { [self] in
             let status = await library.requestAccess()
+            if status != access { refreshAccess() }
             try Task.checkCancellation()
             guard [.authorized, .limited].contains(status) else {
                 error = "Разрешите доступ к «Фото» в настройках iPhone."
                 return
             }
-            if !archive.items.isEmpty {
+            if hasSavedQueue {
                 // A saved queue was hidden while access was revoked. Never replace
                 // a pending deletion with a new selection.
-                let restored = library.assets(ids: archive.items.map(\.id))
-                try await prepare(restored, restoring: archive.items)
-                if !restored.isEmpty { return }
+                try await restore()
+                if !archive.items.isEmpty { return }
             }
             exhausted = false
             let batch: [PHAsset]
-            if let ids {
+            switch source {
+            case .random:
+                try await pickDay()
+                return
+            case .next(let day):
+                if try await !openDay(day, calendar: .current) {
+                    error = "За этот день больше нет доступных кадров. Выберите другой день."
+                }
+                return
+            case .selection(let ids):
                 var unique: Set<String> = []
                 let ordered = ids.filter { unique.insert($0).inserted }
                 batch = library.assets(ids: ordered)
@@ -118,7 +269,7 @@ final class ReviewModel: ObservableObject {
                 if batch.count != ordered.count {
                     error = "Некоторые файлы недоступны. В разбор добавлены только разрешённые."
                 }
-            } else {
+            case .recent:
                 batch = try await library.unseen(excluding: seen, limit: 80)
                 guard !batch.isEmpty else {
                     exhausted = true
@@ -127,6 +278,44 @@ final class ReviewModel: ObservableObject {
             }
             try await prepare(batch, restoring: [])
         }
+    }
+
+    private func pickDay() async throws {
+        let calendar = Calendar.current
+        if dayCandidates == nil {
+            dayCandidates = try await library.availableDays(excluding: seen, calendar: calendar)
+        }
+        var options = dayCandidates ?? []
+        // The last viewed day is a fallback if every other day is exhausted.
+        let previous = archive.lastDay.map { calendar.startOfDay(for: $0) }
+        if let previous, let i = options.firstIndex(of: previous) {
+            options.remove(at: i)
+            options.shuffle()
+            options.insert(previous, at: 0)
+        } else {
+            options.shuffle()
+        }
+        while let day = options.popLast() {
+            try Task.checkCancellation()
+            guard [.authorized, .limited].contains(library.status) else {
+                refreshAccess()
+                error = "Доступ к медиатеке изменился."
+                return
+            }
+            if try await openDay(day, calendar: calendar) { return }
+            dayCandidates?.removeAll { $0 == day }
+        }
+        exhausted = true
+    }
+
+    private func openDay(_ day: Date, calendar: Calendar) async throws -> Bool {
+        guard let interval = calendar.dateInterval(of: .day, for: day) else { return false }
+        let page = try await library.dayPage(interval, excluding: seen)
+        try Task.checkCancellation()
+        let batch = matchingDay(library.assets(ids: page.ids), day: day)
+        guard !batch.isEmpty else { return false }
+        try await prepare(batch, restoring: [], day: interval.start, remaining: page.remaining)
+        return !assets.isEmpty
     }
 
     func cancel() { loading?.cancel() }
@@ -156,7 +345,8 @@ final class ReviewModel: ObservableObject {
         }
     }
 
-    private func prepare(_ batch: [PHAsset], restoring entries: [Entry]) async throws {
+    private func prepare(_ batch: [PHAsset], restoring entries: [Entry],
+                         day: Date? = nil, remaining: Int = 0) async throws {
         // Bound simultaneous iCloud requests, keep only the analysis pixels
         // and preserve the original order regardless of callback order.
         var samples = [[UInt8]?](repeating: nil, count: batch.count)
@@ -185,9 +375,23 @@ final class ReviewModel: ObservableObject {
         let prior = Dictionary(entries.map { ($0.id, $0.state) }, uniquingKeysWith: { first, _ in first })
         // A limited selection can change while a thumbnail is downloading.
         // Only pass assets that are still accessible to the review engine.
-        let allowed = library.assets(ids: batch.map(\.localIdentifier))
+        let allowed = matchingDay(library.assets(ids: batch.map(\.localIdentifier)), day: day)
+        if !entries.isEmpty {
+            // A smaller selection in Settings or a changed capture date can
+            // hide a prior choice. Retain the ID separately until it can be
+            // shown in the bin again. Never include a hidden ID in a deletion.
+            let visible = Set(allowed.map(\.localIdentifier))
+            let missing = entries.filter { $0.state == 2 && !visible.contains($0.id) }.map(\.id)
+            let waiting = library.status == .limited ? missing : library.assets(ids: missing).map(\.localIdentifier)
+            if !waiting.isEmpty && archive.deferredBin != waiting {
+                error = "Часть корзины недоступна. Эти файлы останутся в «Фото» до повторной проверки."
+            }
+            archive.deferredBin = waiting.isEmpty ? nil : waiting
+        }
         let positions = Dictionary(uniqueKeysWithValues: batch.enumerated().map { ($1.localIdentifier, $0) })
         var bursts: [String: UInt32] = [:]
+        var dates: [Date: UInt32] = [:]
+        let calendar = Calendar.current
         kad_reset()
         for asset in allowed {
             let sample = positions[asset.localIdentifier].flatMap { samples[$0] }
@@ -202,7 +406,13 @@ final class ReviewModel: ObservableObject {
                 if bursts[id] == nil { bursts[id] = UInt32(bursts.count + 1) }
                 burst = bursts[id] ?? 0
             }
-            kad_add(valid ? 1 : 0, library.canRemove(asset) ? 0 : 1, burst)
+            var dayCode: UInt32 = 0
+            if let date = asset.creationDate {
+                let start = calendar.startOfDay(for: date)
+                if dates[start] == nil { dates[start] = UInt32(dates.count + 1) }
+                dayCode = dates[start] ?? 0
+            }
+            kad_add_day(valid ? 1 : 0, library.canRemove(asset) ? 0 : 1, burst, dayCode)
         }
         kad_prepare()
         for (i, asset) in allowed.enumerated() {
@@ -211,7 +421,10 @@ final class ReviewModel: ObservableObject {
             }
         }
         assets = allowed
-        undoDepth = 0
+        archive.day = allowed.isEmpty ? nil : day
+        if let day = archive.day { archive.lastDay = day }
+        remainingToday = allowed.isEmpty ? 0 : remaining
+        undoPairs.removeAll()
         sync()
     }
 
@@ -222,21 +435,29 @@ final class ReviewModel: ObservableObject {
             return
         }
         guard kad_mark(UInt32(i), keep ? 1 : 2) != 0 else { return }
-        undoDepth += 1
+        undoPairs.append(pair)
         sync()
     }
 
     func choose(_ i: Int) {
         guard !busy, series.contains(i), kad_choose(UInt32(i)) != 0 else { return }
-        undoDepth += 1
+        undoPairs.append(pair)
+        sync()
+    }
+
+    func comparePair(keeping i: Int?) {
+        guard !busy, pair.count == 2, !pair.contains(where: isProtected),
+              i == nil || i == pair[0] || i == pair[1] else { return }
+        let mask: UInt32 = i == nil ? 3 : (i == pair[0] ? 1 : 2)
+        guard kad_pair(UInt32(pair[0]), UInt32(pair[1]), mask) != 0 else { return }
+        undoPairs.append(pair)
         sync()
     }
 
     func undo() {
         guard canUndo else { return }
         kad_undo()
-        undoDepth -= 1
-        sync()
+        sync(restoringPair: undoPairs.removeLast())
     }
 
     /// Called only from the user's final confirmation in the bin.
@@ -253,7 +474,7 @@ final class ReviewModel: ObservableObject {
         do {
             try await library.delete(ids: reviewed.map(\.localIdentifier))
             kad_commit()
-            undoDepth = 0
+            undoPairs.removeAll()
             archive.deleted += reviewed.count
             archive.deletedVideos += reviewed.filter { $0.mediaType == .video }.count
             sync()
@@ -264,11 +485,12 @@ final class ReviewModel: ObservableObject {
         }
     }
 
-    private func sync() {
+    private func sync(restoringPair: [Int] = []) {
         current = Int(kad_current())
         let states = assets.indices.map { kad_state(UInt32($0)) }
         bin = states.indices.filter { states[$0] == 2 }
         kept = states.filter { $0 == 1 }.count
+        processed = states.filter { $0 != 0 }.count
         let group = kad_group(UInt32(current))
         let pending = states.indices.filter {
             group != 0 && states[$0] == 0 && kad_group(UInt32($0)) == group
@@ -276,6 +498,20 @@ final class ReviewModel: ObservableObject {
         series = pending.count < 2 ? [] : pending
         recommended = series.first { kad_best(UInt32($0)) != 0 } ?? series.max {
             kad_score(UInt32($0)) < kad_score(UInt32($1))
+        }
+        pair = []
+        if dayMode, series.isEmpty, analyzed(current), !isProtected(current) {
+            let candidates = states.indices.filter { states[$0] == 0 && $0 != current }
+            let groups = Dictionary(grouping: candidates) { kad_group(UInt32($0)) }
+            let singles = candidates.filter { i in
+                let id = kad_group(UInt32(i))
+                return (id == 0 || groups[id]?.count == 1) && analyzed(i) && !isProtected(i)
+            }
+            if restoringPair.count == 2 && restoringPair[0] == current && singles.contains(restoringPair[1]) {
+                pair = restoringPair
+            } else if let peer = singles.randomElement() {
+                pair = [current, peer]
+            }
         }
         archive.items = states.indices.compactMap { i in
             states[i] == 3 ? nil : Entry(id: assets[i].localIdentifier, state: states[i])
@@ -294,13 +530,18 @@ final class ReviewModel: ObservableObject {
             return
         }
         let keptIDs = archive.items.filter { $0.state == 1 }.map(\.id)
-        guard saveHistory(seen.union(keptIDs)) else { return }
+        if !keptIDs.isEmpty, !saveHistory(seen.union(keptIDs)) { return }
+        if let day = reviewDay, remainingToday == 0, processed == assets.count {
+            dayCandidates?.removeAll { $0 == day }
+        }
+        archive.day = nil
         clearMemory()
         sync()
     }
 
     func resetHistory() {
         guard !busy, saveHistory([]) else { return }
+        dayCandidates = nil
         exhausted = false
     }
 
@@ -326,7 +567,10 @@ final class ReviewModel: ObservableObject {
         bin = []
         kept = 0
         series = []
-        undoDepth = 0
+        pair = []
+        processed = 0
+        remainingToday = 0
+        undoPairs.removeAll()
         recommended = nil
     }
 }
