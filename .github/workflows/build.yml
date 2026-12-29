@@ -47,7 +47,7 @@ jobs:
           path: dist
 
   iphone:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 15
     env:
       RUSTUP_TOOLCHAIN: stable
