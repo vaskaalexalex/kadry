@@ -1,0 +1,17 @@
+/.tools/
+/target/
+/dist/
+/build/
+/node_modules/
+/playwright-report/
+/test-results/
+*.p12
+*.mobileprovision
+*.cer
+*.key
+*.pem
+*.ipa
+*.xcuserstate
+xcuserdata/
+.env*
+.DS_Store

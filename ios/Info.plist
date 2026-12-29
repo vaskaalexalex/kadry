@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key><string>ru</string>
+  <key>CFBundleDisplayName</key><string>Кадры</string>
+  <key>CFBundleName</key><string>Kadry</string>
+  <key>CFBundleExecutable</key><string>Kadry</string>
+  <key>CFBundleIdentifier</key><string>io.github.vaskaalexalex.kadry</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>1.0.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>CFBundleSupportedPlatforms</key><array><string>iPhoneOS</string></array>
+  <key>CFBundleIcons</key>
+  <dict>
+    <key>CFBundlePrimaryIcon</key>
+    <dict>
+      <key>CFBundleIconFiles</key><array><string>Icon60</string></array>
+      <key>UIPrerenderedIcon</key><false/>
+    </dict>
+  </dict>
+  <key>LSRequiresIPhoneOS</key><true/>
+  <key>MinimumOSVersion</key><string>17.0</string>
+  <key>UIDeviceFamily</key><array><integer>1</integer></array>
+  <key>UIRequiredDeviceCapabilities</key><array><string>arm64</string></array>
+  <key>UILaunchScreen</key><dict/>
+  <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+  <key>UIApplicationSceneManifest</key>
+  <dict>
+    <key>UIApplicationSupportsMultipleScenes</key><false/>
+    <key>UISceneConfigurations</key><dict/>
+  </dict>
+  <key>NSPhotoLibraryUsageDescription</key>
+  <string>Кадры покажут выбранные фото и видео, сравнят похожие снимки и удалят из медиатеки только то, что вы подтвердите в корзине.</string>
+  <key>PHPhotoLibraryPreventAutomaticLimitedAccessAlert</key><true/>
+  <key>UIUserInterfaceStyle</key><string>Light</string>
+</dict>
+</plist>

@@ -1,0 +1,16 @@
+[package]
+name = "kadry"
+version = "1.0.0"
+edition = "2021"
+publish = false
+description = "Local photo review engine for iOS and the web"
+
+[lib]
+crate-type = ["rlib"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = "debuginfo"
+panic = "abort"
+codegen-units = 1

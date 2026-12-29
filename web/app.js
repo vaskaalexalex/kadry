@@ -1,0 +1,420 @@
+import { icon } from './icons.js';
+import { examples, inspect } from './media.js';
+
+const $ = (selector) => document.querySelector(selector);
+const main = $('#main');
+const sheet = $('#sheet');
+const picker = $('#files');
+for (const el of document.querySelectorAll('i[data-icon]')) el.outerHTML = icon(el.dataset.icon);
+const welcome = main.innerHTML;
+const key = 'kadry.v1:' + new URL('.', location.href).pathname;
+const text = (s) => String(s).replace(/[&<>"']/g, (ch) => '&#' + ch.charCodeAt(0) + ';');
+const mb = (bytes) => (bytes / (1024 * 1024)).toLocaleString('ru', { maximumFractionDigits: 1 }) + ' МБ';
+const btn = (act, label, cls = 'primary', ico = '') =>
+  `<button class="${cls}" data-action="${act}">${ico ? icon(ico) : ''}${label}</button>`;
+const circle = (act, label, ico) =>
+  `<button class="circle" aria-label="${label}" data-action="${act}">${icon(ico)}</button>`;
+let engine,
+  items = [],
+  demo = false,
+  loading = false,
+  cancelled = false,
+  moving = false;
+let tab = 'home',
+  timer,
+  selection;
+let totals = { deleted: 0, videos: 0, bytes: 0, pending: [] };
+try {
+  const prior = JSON.parse(localStorage.getItem(key));
+  if (prior) totals = prior;
+} catch {
+  toast('Нет доступа к истории. Проверьте настройки браузера.');
+}
+
+const state = (i) => engine.kad_state(i);
+const indices = () => items.map((_, i) => i);
+const marked = () => indices().filter((i) => state(i) === 2);
+const bin = () => (items.length ? marked().map((i) => ({ ...items[i], i })) : totals.pending);
+
+function toast(message) {
+  const el = $('#toast');
+  clearTimeout(timer);
+  el.textContent = message;
+  el.hidden = false;
+  timer = setTimeout(() => (el.hidden = true), 4000);
+}
+function save() {
+  if (demo) return;
+  if (items.length)
+    totals.pending = bin().map(({ name, size, video, thumb, i }) => ({ name, size, video, thumb, i }));
+  try {
+    localStorage.setItem(key, JSON.stringify(totals));
+  } catch {
+    toast('Память браузера недоступна. Эти изменения сохранятся только до перезагрузки.');
+  }
+}
+function modal(title, content) {
+  sheet.innerHTML = `<section class="sheet"><div class="row"><h2 id="modal-title">${title}</h2>${circle('cancel', 'Закрыть', 'close')}</div>${content}</section>`;
+  if (!sheet.open) sheet.showModal();
+  sheet.scrollTop = 0;
+}
+function empty(ico, title, message, buttons) {
+  return `<section class="empty"><div class="medallion">${icon(ico)}</div><h2>${title}</h2><p>${message}</p><div class="actions">${buttons}</div></section>`;
+}
+function release() {
+  for (const item of items) URL.revokeObjectURL(item.url);
+  engine?.kad_reset();
+  items = [];
+  demo = false;
+}
+function finish() {
+  release();
+  render('home');
+}
+
+async function start(files) {
+  if (files && (!files.length || files.length > 200)) {
+    if (files.length) toast('Выберите до 200 файлов за один раз.');
+    return;
+  }
+  if (loading || items.length || totals.pending.length) return;
+  loading = true;
+  cancelled = false;
+  demo = !files;
+  main.innerHTML = empty(
+    'cards',
+    'Ищем похожие кадры',
+    'Анализируем снимки на устройстве.',
+    `<progress value="0" aria-label="Анализ фотографий"></progress>${btn('stop', 'Отменить', 'link')}`,
+  );
+  try {
+    if (!engine) {
+      const result = await WebAssembly.instantiate(await (await fetch('./kadry.wasm')).arrayBuffer());
+      engine = result.instance.exports;
+    }
+    engine.kad_reset();
+    const batch = files || (await examples());
+    $('progress').max = batch.length;
+    for (const file of batch) {
+      if (cancelled) break;
+      const item = await inspect(file, engine);
+      if (item) items.push(item);
+      $('progress').value++;
+    }
+    if (cancelled || !items.length) {
+      if (!cancelled) toast('Браузер не смог открыть файлы. Попробуйте JPEG, PNG или MP4.');
+      release();
+    } else {
+      if (items.length < batch.length) toast(`Пропущено недоступных файлов: ${batch.length - items.length}`);
+      engine.kad_prepare();
+    }
+  } catch {
+    release();
+    toast('Не удалось начать разбор. Обновите страницу и попробуйте ещё раз.');
+  } finally {
+    loading = false;
+    render('home');
+  }
+}
+
+function series() {
+  const group = engine.kad_group(engine.kad_current());
+  return group ? indices().filter((j) => state(j) === 0 && engine.kad_group(j) === group) : [];
+}
+function best(group) {
+  return (
+    group.find((j) => engine.kad_best(j)) ??
+    group.reduce((a, b) => (engine.kad_score(b) > engine.kad_score(a) ? b : a))
+  );
+}
+function media({ video, url, name, thumb }, cls = '') {
+  if (!url && !thumb) return icon('play');
+  if (video && url)
+    return `<video class="${cls}" controls playsinline preload="metadata" src="${url}"></video>`;
+  return `<img class="${cls}" draggable="false" alt="${text(name)}" src="${url || thumb}">`;
+}
+function review() {
+  if (!items.length) {
+    if (totals.pending.length)
+      return empty(
+        'trash',
+        'В корзине остались файлы',
+        'Проверьте прошлый отбор перед новым разбором. Оригиналы в «Фото» не изменились.',
+        btn('bin', `Проверить корзину · ${bin().length}`),
+      );
+    return welcome;
+  }
+  const i = engine.kad_current();
+  if (i >= items.length) {
+    const n = marked().length;
+    const kept = indices().filter((j) => state(j) === 1).length;
+    return empty(
+      'check',
+      demo ? 'Пример разобран' : 'Разбор завершён',
+      `Оставлено ${kept} · В корзине ${n}` + (demo ? '<br>Пример не влияет на статистику.' : ''),
+      (n ? btn('bin', 'Проверить корзину') : btn('finish', 'Готово')) +
+        (engine.kad_can_undo() ? btn('undo', 'Отменить последнее', 'link', 'undo') : '') +
+        (demo && n ? btn('finish', 'Выйти из примера', 'link') : ''),
+    );
+  }
+  const item = items[i];
+  const group = series();
+  const ready = indices().filter((j) => state(j) !== 0).length;
+  const control = (act, label, cls, ico, disabled = '') =>
+    `<button class="control" data-action="${act}" ${disabled}><span class="circle ${cls}">${icon(ico)}</span>${label}</button>`;
+  return `<section class="deck">
+    <div class="row"><span class="eyebrow">${demo ? 'Пример' : 'Разбор'} · ${ready + 1} из ${items.length}</span>${btn('exit', 'Завершить', 'link')}</div>
+    <progress max="${items.length}" value="${ready}" aria-label="Разобрано"></progress>
+    <div class="preview">${media(item)}
+      ${group.length > 1 && best(group) === i ? `<span class="badge">${icon('star')}Лучший в серии</span>` : ''}
+      <button class="expand" data-action="view:${i}" aria-label="Увеличить">${icon('expand')}</button>
+      <div class="sticker discard">${icon('trash')}</div><div class="sticker keep">${icon('check')}</div>
+    </div>
+    <div class="row details"><span class="truncate">${text(item.name)} · ${mb(item.size)}</span>
+    ${group.length > 1 ? btn('compare', `Серия · ${group.length}`, 'link', 'cards') : '<span aria-hidden="true" style="height:44px"></span>'}</div>
+    <div class="controls">
+      ${control('trash', 'В корзину', 'negative', 'trash')}
+      ${control('undo', 'Назад', 'undo', 'undo', engine.kad_can_undo() ? '' : 'disabled')}
+      ${control('keep', 'Оставить', 'positive', 'check')}
+    </div></section>`;
+}
+function trash() {
+  const list = bin();
+  if (!list.length)
+    return empty(
+      'trash',
+      'Корзина пуста',
+      'Здесь появятся кадры, которые вы смахнули влево.',
+      btn('home', 'К разбору'),
+    );
+  return `<section class="panel"><div class="row"><h2>${demo ? 'Пример · ' : ''}Корзина</h2><b>${list.length} шт.</b></div>
+    <p class="note">${demo ? 'В примере используются тестовые снимки.' : 'Safari не может удалить оригиналы. Сверьте кадры, удалите их в «Фото» и подтвердите результат здесь. Для прямого удаления используйте версию для iPhone.'}</p>
+    <div class="items">${list
+      .map(
+        (item) => `<div class="item">
+      ${item.thumb || item.url ? `<button data-action="view:${item.i}" aria-label="Просмотреть ${text(item.name)}">${item.thumb ? `<img alt="" src="${item.thumb}">` : `<span class="video">${icon('play')}</span>`}</button>` : `<span class="video">${icon('play')}</span>`}
+      <span class="truncate">${text(item.name)}<small>${item.video ? 'Видео' : 'Фото'} · ${mb(item.size)}</small></span>
+      ${btn('restore:' + item.i, 'Вернуть', 'link')}</div>`,
+      )
+      .join('')}</div>
+      ${!demo ? btn('copy', 'Скопировать имена файлов', 'link', 'copy') : ''}
+      ${btn('confirm', demo ? 'Очистить пример' : 'Подтвердить удаление', 'primary danger')}
+      ${btn('home', 'К разбору', 'link')}
+    </section>`;
+}
+function stats() {
+  return `<section class="panel"><h2>Статистика</h2>
+    <div class="summary">${icon('chart')}Удалено за всё время<strong>${totals.deleted.toLocaleString('ru')}</strong>фото и видео</div>
+    <div class="metrics">
+      <div class="row">Фотографии<b>${totals.deleted - totals.videos}</b></div>
+      <div class="row">Видео<b>${totals.videos}</b></div>
+      <div class="row">Объём файлов<b>${mb(totals.bytes)}</b></div>
+      <div class="row">В корзине<b>${totals.pending.length}</b></div>
+    </div><p class="note">Здесь учитываются только подтверждённые вами удаления в этом браузере. История хранится на устройстве и пропадёт при очистке данных сайта.</p>
+    ${btn('home', 'К разбору')}</section>`;
+}
+function render(next = tab) {
+  tab = next;
+  for (const el of document.querySelectorAll('nav button')) {
+    if (el.dataset.action === tab) el.setAttribute('aria-current', 'page');
+    else el.removeAttribute('aria-current');
+  }
+  const n = bin().length;
+  $('#count').hidden = !n;
+  $('#count').textContent = n;
+  main.innerHTML = tab === 'home' ? review() : tab === 'bin' ? trash() : stats();
+  if ($('.preview')) bindSwipe($('.preview'));
+  window.scrollTo(0, 0);
+}
+function compare(selected) {
+  const group = series();
+  const recommendation = best(group);
+  selection = selected ?? recommendation;
+  modal(
+    `Серия · ${group.length}`,
+    media(items[selection], 'large compare') +
+      `<div class="strip">${group
+        .map(
+          (i) => `<button aria-pressed="${selection === i}" data-action="select:${i}">
+      <img src="${items[i].thumb}" alt="${text(items[i].name)}">${i === recommendation ? icon('star') : ''}</button>`,
+        )
+        .join('')}</div>
+    <p class="note">${selection === recommendation ? 'Рекомендуем этот кадр по резкости и освещению.' : 'Вы выбрали другой кадр.'} Остальные снимки серии попадут в корзину.</p>` +
+      btn('choose', 'Оставить выбранный') +
+      btn('cancel', 'Разобрать по одному', 'link'),
+  );
+  sheet.querySelector('[aria-pressed=true]').scrollIntoView({ block: 'nearest', inline: 'nearest' });
+}
+function apply() {
+  save();
+  render();
+}
+
+function decide(keep) {
+  const el = $('.preview');
+  if (!el || moving) return;
+  moving = true;
+  const i = engine.kad_current();
+  el.dataset.choice = keep ? 'keep' : 'bin';
+  const end = () => {
+    engine.kad_mark(i, keep ? 1 : 2);
+    moving = false;
+    apply();
+  };
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return end();
+  el.animate(
+    [
+      { transform: el.style.transform || 'none' },
+      { transform: `translateX(${keep ? 120 : -120}%) rotate(${keep ? 16 : -16}deg)`, opacity: 0 },
+    ],
+    { duration: 170, fill: 'forwards' },
+  ).finished.then(end, end);
+}
+function bindSwipe(el) {
+  let drag;
+  el.onpointerdown = (e) => {
+    if (moving || e.button !== 0 || !e.isPrimary || e.target.closest('button')) return;
+    if (e.target.tagName === 'VIDEO' && e.clientY > el.getBoundingClientRect().bottom - 58) return;
+    drag = e.clientX;
+    el.setPointerCapture(e.pointerId);
+  };
+  el.onpointermove = (e) => {
+    if (drag == null || !e.isPrimary) return;
+    const dx = e.clientX - drag;
+    el.style.transform = `translateX(${dx}px) rotate(${dx / 17}deg)`;
+    el.dataset.choice = Math.abs(dx) < 25 ? '' : dx > 0 ? 'keep' : 'bin';
+  };
+  el.onpointerup = (e) => {
+    if (drag == null || !e.isPrimary) return;
+    const dx = e.clientX - drag;
+    drag = null;
+    if (Math.abs(dx) > Math.min(80, el.clientWidth * 0.19)) decide(dx > 0);
+    else reset();
+  };
+  function reset() {
+    drag = null;
+    el.dataset.choice = '';
+    el.style.transform = '';
+  }
+  el.onpointercancel = reset;
+}
+function help() {
+  modal(
+    'Как пользоваться',
+    `<p><b>Выберите фото и видео.</b> До 200 за раз. Файлы обрабатываются на устройстве. После перезагрузки сохраняются только список корзины, миниатюры и статистика.</p>
+  <p><b>Смахивайте влево</b>, чтобы отправить кадр в корзину, <b>вправо</b> — чтобы оставить. Также работают кнопки и стрелки клавиатуры.</p>
+  <p><b>Нажмите «Серия»</b>, чтобы сравнить похожие снимки. Звезда отмечает рекомендацию по резкости и свету.</p>
+  <p><b>В Safari</b> оригиналы нужно удалить вручную в «Фото». В версии для iPhone удаление доступно прямо из корзины.</p>
+  <p><b>На экран «Домой».</b> В Safari откройте «Поделиться» и выберите «На экран Домой».</p>` +
+      btn('cancel', 'Понятно'),
+  );
+}
+document.addEventListener('click', async (e) => {
+  const action = e.target.closest('[data-action]')?.dataset.action;
+  if (!action || moving || (loading && action !== 'stop')) return;
+  const [cmd, arg] = action.split(':');
+  const i = Number(arg);
+  if (sheet.open && cmd !== 'select') sheet.close();
+  switch (cmd) {
+    case 'home':
+    case 'bin':
+    case 'stats':
+      return render(cmd);
+    case 'help':
+      return help();
+    case 'stop':
+      cancelled = true;
+      return;
+    case 'demo':
+      return start();
+    case 'pick':
+      return picker.click();
+    case 'exit':
+      if (!demo && marked().length) return render('bin');
+      return modal(
+        'Завершить разбор?',
+        `<p>${demo ? 'Все решения в примере будут сброшены.' : 'Оригиналы останутся в «Фото». Текущий отбор будет сброшен.'}</p>` +
+          btn('finish', 'Завершить') +
+          btn('cancel', 'Продолжить разбор', 'link'),
+      );
+    case 'finish':
+      return finish();
+    case 'trash':
+      return decide(false);
+    case 'keep':
+      return decide(true);
+    case 'undo':
+      engine.kad_undo();
+      return apply();
+    case 'compare':
+      return compare();
+    case 'select':
+      return compare(i);
+    case 'choose':
+      engine.kad_choose(selection);
+      return apply();
+    case 'view': {
+      const item = items[i] || bin().find((entry) => entry.i === i);
+      return modal(
+        item.url ? 'Просмотр' : 'Миниатюра',
+        media(item, 'large') + `<p class="note">${text(item.name)}</p>`,
+      );
+    }
+    case 'restore':
+      if (items.length) engine.kad_mark(i, 1);
+      else totals.pending = totals.pending.filter((entry) => entry.i !== i);
+      return apply();
+    case 'copy': {
+      const names = bin()
+        .map((item) => item.name)
+        .join('\n');
+      try {
+        await navigator.clipboard.writeText(names);
+        toast('Имена скопированы');
+      } catch {
+        modal('Имена файлов', `<pre>${text(names)}</pre>`);
+      }
+      return;
+    }
+    case 'confirm':
+      if (demo) {
+        engine.kad_commit();
+        return render('home');
+      }
+      return modal(
+        'Удалили в «Фото»?',
+        `<p>В корзине ${bin().length} шт. Подтвердите, только если уже удалили все эти оригиналы вручную. Мы обновим статистику и очистим список.</p>` +
+          btn('deleted', 'Да, уже удалено') +
+          btn('cancel', 'Вернуться к списку', 'link'),
+      );
+    case 'deleted': {
+      const list = bin();
+      totals.deleted += list.length;
+      totals.videos += list.filter((x) => x.video).length;
+      totals.bytes += list.reduce((sum, x) => sum + x.size, 0);
+      totals.pending = [];
+      engine?.kad_commit();
+      save();
+      render(items.length ? 'home' : 'stats');
+      toast('Статистика обновлена');
+    }
+  }
+});
+picker.onchange = () => {
+  const batch = [...picker.files];
+  picker.value = '';
+  if (batch.length) start(batch);
+};
+sheet.onclose = () => {
+  if (!sheet.open) sheet.replaceChildren();
+};
+document.onkeydown = (e) => {
+  if (e.repeat || sheet.open || e.target.tagName === 'VIDEO' || !$('.preview')) return;
+  if (['ArrowLeft', 'ArrowRight'].includes(e.key)) {
+    e.preventDefault();
+    decide(e.key === 'ArrowRight');
+  }
+};
+render();
+if ('serviceWorker' in navigator)
+  navigator.serviceWorker.register('./sw.js').catch(() => toast('Офлайн-режим недоступен'));

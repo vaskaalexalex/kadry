@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#f6f8ff" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-title" content="Кадры" />
+    <meta
+      name="description"
+      content="Сортируйте фото и видео свайпами. Сравнивайте похожие кадры и выбирайте лучший прямо на устройстве."
+    />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; img-src 'self' blob: data:; media-src 'self' blob:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Кадры — разбор медиатеки</title>
+    <link rel="icon" href="./assets/mark.svg" />
+    <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <header>
+      <button class="brand" data-action="home">
+        <img src="./assets/mark.svg" alt="" width="43" height="43" />Кадры
+      </button>
+      <nav aria-label="Разделы">
+        <button data-action="home" aria-current="page"><i data-icon="cards"></i>Разбор</button>
+        <button data-action="bin"><i data-icon="trash"></i>Корзина<span id="count" hidden></span></button>
+        <button data-action="stats"><i data-icon="chart"></i>Статистика</button>
+      </nav>
+      <button class="circle help" data-action="help" aria-label="Как пользоваться">
+        <i data-icon="help"></i>
+      </button>
+    </header>
+    <main id="main">
+      <section class="start">
+        <div class="art" aria-hidden="true">
+          <div class="print left"><img src="./assets/surf.jpg" alt="" /></div>
+          <div class="print right"><img src="./assets/alps.jpg" alt="" /></div>
+          <div class="print center"><img src="./assets/coast.jpg" alt="" fetchpriority="high" /></div>
+          <div class="sticker discard"><i data-icon="trash"></i></div>
+          <div class="sticker keep"><i data-icon="check"></i></div>
+        </div>
+        <div class="intro">
+          <h1>Разбор <span>медиатеки</span></h1>
+          <p>Смахивайте лишнее влево,<br />а любимые кадры — вправо.</p>
+          <div class="actions">
+            <button class="primary" data-action="pick"><i data-icon="photo"></i>Выбрать фото и видео</button>
+            <button class="link demo" data-action="demo">
+              <i data-icon="play"></i>Попробовать на примере
+            </button>
+          </div>
+        </div>
+      </section>
+      <div class="privacy"><i data-icon="shield"></i>Фото и видео остаются на устройстве</div>
+    </main>
+    <input type="file" id="files" accept="image/*,video/*" multiple hidden />
+    <dialog id="sheet" aria-labelledby="modal-title"></dialog>
+    <div id="toast" role="status" hidden></div>
+    <noscript>Для разбора фотографий включите JavaScript.</noscript>
+  </body>
+</html>

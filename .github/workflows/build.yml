@@ -1,0 +1,85 @@
+name: Build Kadry
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kadry-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown
+      - run: |
+          cargo +stable fmt --check
+          cargo +stable clippy --locked --all-targets -- -D warnings
+          cargo +stable test --locked
+      - run: npm ci
+      - run: npm run build
+        env:
+          RUSTUP_TOOLCHAIN: stable
+      - run: npx playwright install --with-deps chromium webkit
+      - run: npm test
+      - run: cd dist && zip -q -r ../Kadry-web.zip .
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Kadry-web
+          path: Kadry-web.zip
+          if-no-files-found: error
+      - uses: actions/upload-pages-artifact@v4
+        if: github.ref == 'refs/heads/main'
+        with:
+          path: dist
+
+  iphone:
+    runs-on: macos-15
+    timeout-minutes: 15
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+      - run: bash scripts/test-model.sh
+      - run: bash scripts/build-ios.sh
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Kadry-iPhone
+          if-no-files-found: error
+          path: |
+            build/Kadry.ipa
+            build/Kadry.ipa.sha256
+
+  pages:
+    needs: web
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deploy
